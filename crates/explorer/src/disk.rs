@@ -25,6 +25,7 @@ pub enum Msg {
     Picture(Key, Option<Pixels>),
     Drives(Vec<Entry>),
     Accent(Option<smooth_core::color::Color>),
+    Vault(crate::vault::Vault),
     /// Something in the folder with this ticket is different now.
     Changed(u64),
     /// Files were changed, or not.
@@ -170,9 +171,17 @@ pub fn list(link: &Link, ticket: u64, place: Place) {
                 Place::Gallery => Ok(gallery()),
                 Place::Computer => Ok(drives()),
                 Place::Folder(p) => folder(&p),
+                // It is read where it is shown.
+                Place::Note(_) => Ok(vec![]),
             },
         ))
     });
+}
+
+/// Read the notes around one.
+pub fn vault(link: &Link, root: PathBuf) {
+    let link = link.clone();
+    thread("vault", move || link.send(Msg::Vault(crate::vault::Vault::read(root))));
 }
 
 pub fn look_up_drives(link: &Link) {

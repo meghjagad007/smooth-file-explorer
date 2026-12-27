@@ -1,6 +1,10 @@
 //! What the islands look like. Every function paints one and says, in the same pass, what can be clicked.
 use crate::disk::{Key, Pictures};
+use crate::md::{self, Kind, Link};
 use crate::model::*;
+use crate::note::pos;
+use crate::page::Page;
+use crate::vault::{self, Vault};
 use serde::{Deserialize, Serialize};
 use smooth_compose::{Align, Bitmap, Painter, TextStyle};
 use smooth_core::color::{Color, Palette};
@@ -52,6 +56,11 @@ pub mod g {
     pub const MAX: char = '\u{E922}';
     pub const RESTORE: char = '\u{E923}';
     pub const SHUT: char = '\u{E8BB}';
+    pub const NOTE: char = '\u{E70B}';
+    pub const BOLD: char = '\u{E8DD}';
+    pub const ITALIC: char = '\u{E8DB}';
+    pub const TASK: char = '\u{E73A}';
+    pub const CODE: char = '\u{E943}';
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -110,6 +119,16 @@ pub enum Act {
     CopyPath,
     Reveal,
     Properties,
+    NewNote,
+    /// Only read a note, or write as well.
+    Read(bool),
+    /// Signs around what is selected.
+    Around(&'static str),
+    NoteLink,
+    Task,
+    SelectAll,
+    /// To a line of a note.
+    Line(usize),
     /// Whether other programs open folders here.
     Default,
     Deselect,
@@ -206,8 +225,18 @@ pub struct State {
     pub maximised: bool,
     pub side_scroll: f32,
     pub pics: RefCell<Pics>,
+    /// The notes that tabs show.
+    pub pages: HashMap<PathBuf, Page>,
+    pub vault: Vault,
 }
 impl State {
+    /// The note in front.
+    pub fn page(&self) -> Option<&Page> {
+        self.pages.get(self.tab().place.note()?)
+    }
+    pub fn writing(&self) -> bool {
+        self.page().is_some_and(|p| !p.read)
+    }
     pub fn tab(&self) -> &Tab {
         &self.tabs[self.now]
     }
@@ -228,7 +257,7 @@ impl State {
     }
     /// How much of the files island is above the files.
     pub fn head(&self) -> f32 {
-        if self.kept.grid {
+        if self.kept.grid || self.tab().place.note().is_some() {
             56.0
         } else {
             84.0
@@ -364,6 +393,7 @@ impl Board<'_, '_> {
             Place::Home => self.p.icon(g::HOME, r, size, c.text),
             Place::Gallery => self.p.icon(g::PICTURE, r, size, c.text),
             Place::Computer => self.p.icon(g::COMPUTER, r, size, c.text),
+            Place::Note(_) => self.p.icon(g::NOTE, r, size, c.text),
             Place::Folder(p) => self.picture(&Entry { path: p.clone(), dir: true, ..Default::default() }, r, 1.0, 0.0),
         }
     }
@@ -430,7 +460,7 @@ impl Board<'_, '_> {
             self.p.icon(g::CLOSE, x, 10.0, c.dim);
             self.spot(rect(x.x, x.cy() - 13.0, 26.0, 26.0), 13.0, Act::ClearSearch);
         }
-        let hint = format!("Filter {}", t.place.title());
+        let hint = format!("{} {}", if t.place.note().is_some() { "Find in" } else { "Filter" }, t.place.title());
         match &self.st.edit {
             Some((Field::Search, b)) => self.typing(b, r, 14.0, &hint),
             _ if t.query.is_empty() => {
@@ -508,6 +538,9 @@ impl Board<'_, '_> {
     pub fn head(&mut self) {
         let (c, st) = (self.st.pal, self.st);
         let t = st.tab();
+        if t.place.note().is_some() {
+            return self.note_head();
+        }
         let mut a = rect(20.0, 0.0, self.p.size.0 - 32.0, 56.0);
         // Icons or a list.
         let both = a.cut_right(84.0).center(84.0, 34.0);
@@ -645,6 +678,9 @@ impl Board<'_, '_> {
     pub fn details(&mut self) {
         let (c, st, t) = (self.st.pal, self.st, self.st.tab());
         let mut a = self.p.area().inset(18.0, 0.0);
+        if let Some((p, path)) = st.page().zip(t.place.note()) {
+            return self.note_details(p, path, a);
+        }
         let head = a.cut_top(56.0);
         self.text("Details", head, 16.0, 600, c.text);
         let chosen = t.selected();
@@ -752,9 +788,11 @@ impl Board<'_, '_> {
             }
             self.spot(r, 17.0, act);
         }
-        let r = a.cut_left(36.0);
-        self.p.icon(g::CLOSE, r, 11.0, c.dim);
-        self.spot(r, 17.0, Act::Deselect);
+        if self.st.page().is_none() {
+            let r = a.cut_left(36.0);
+            self.p.icon(g::CLOSE, r, 11.0, c.dim);
+            self.spot(r, 17.0, Act::Deselect);
+        }
     }
 
     pub fn note(&mut self) {
@@ -777,6 +815,177 @@ impl Board<'_, '_> {
         self.spot(a, 0.0, Act::Edit(Field::Name));
         self.p.stroke(a.inset(1.0, 1.0), 11.0, 1.5, self.st.pal.accent);
         self.typing(b, a.inset(12.0, 0.0), 14.0, "Name");
+    }
+
+    fn note_head(&mut self) {
+        let (c, st) = (self.st.pal, self.st);
+        let mut a = rect(20.0, 0.0, self.p.size.0 - 32.0, 56.0);
+        if let Some(p) = st.page() {
+            let both = a.cut_right(132.0).center(132.0, 34.0);
+            self.p.fill(both, 12.0, c.well);
+            for ((name, read), r) in [("Edit", false), ("Read", true)].into_iter().zip(both.inset(2.0, 2.0).columns(2, 0.0)) {
+                let on = p.read == read;
+                if on {
+                    self.p.fill(r, 10.0, c.accent);
+                }
+                self.center(name, r, 13.0, if on { 600 } else { 400 }, if on { c.on_accent } else { c.dim });
+                self.spot(r, 10.0, Act::Read(read));
+            }
+            a.cut_right(8.0);
+        }
+        let pane = a.cut_right(36.0).center(36.0, 34.0);
+        self.p.icon(g::PANE, pane, 15.0, if st.kept.details { c.accent } else { c.dim });
+        self.spot(pane, 10.0, Act::Details);
+        let new = a.cut_right(40.0).center(36.0, 34.0);
+        self.button(g::ADD, new, 14.0, true, Act::NewNote);
+        let title = st.tab().place.title();
+        let w = self.p.measure(&title, 18.0, 600).min(a.w - 70.0).max(0.0) + 1.0;
+        let r = a.cut_left(w);
+        self.text(&title, r, 18.0, 600, c.text);
+        self.spot(rect(r.x - 8.0, 11.0, r.w + 16.0, 34.0), 10.0, Act::Rename);
+        a.cut_left(14.0);
+        if let Some(p) = st.page() {
+            let say = if p.stuck {
+                "Not saved"
+            } else if p.note.changed() {
+                "Writing"
+            } else {
+                "Saved"
+            };
+            self.text(say, rect(a.x, a.y + 2.0, a.w, a.h), 12.5, 400, if p.stuck { c.bad } else { c.faint });
+        }
+    }
+    /// What lies between two heights of a note. The painter's origin is at `top`.
+    pub fn page(&mut self, top: f32, bottom: f32) {
+        let (c, st) = (self.st.pal, self.st);
+        let Some(p) = st.page() else { return };
+        let here = st.tab().place.note().unwrap_or(Path::new(""));
+        let (from, to) = p.note.selection();
+        let caret = p.note.caret.line;
+        let seen = p.between(top, bottom);
+        for i in seen.clone() {
+            let b = &p.blocks[i];
+            let (x, y) = (p.x + b.left, b.y + b.top - top);
+            if b.code() && (i == seen.start || !p.blocks[i - 1].code()) {
+                // One box behind all of it, also behind what is painted elsewhere.
+                let first = (0..=i).rev().take_while(|n| p.blocks[*n].code()).last().unwrap_or(i);
+                let last = (i..p.blocks.len()).take_while(|n| p.blocks[*n].code()).last().unwrap_or(i);
+                let (f, l) = (&p.blocks[first], &p.blocks[last]);
+                self.p.fill(rect(p.x, f.y + f.top - top, p.w, l.y + l.h - f.y - f.top), 10.0, c.well);
+            }
+            if from != to && (from.line..=to.line).contains(&i) {
+                let (a, z) = (if i == from.line { from.col } else { 0 }, if i == to.line { to.col } else { p.note.len(i) });
+                let mut boxes = p.boxes(i, a, z);
+                if i < to.line {
+                    // The end of the line is selected too.
+                    let (ex, ey, eh) = p.spot(pos(i, p.note.len(i)));
+                    boxes.push(rect(ex, ey, 6.0, eh));
+                }
+                for r in boxes {
+                    self.p.fill(r.offset(p.x, -top), 3.0, c.accent.alpha(0.35));
+                }
+            }
+            let mut n = 0;
+            for (k, l) in b.looks.iter().zip(b.text.lengths()) {
+                let col = match k.bits {
+                    x if x & md::SIGN != 0 => None,
+                    x if x & md::CODE != 0 && !b.code() => Some(c.track),
+                    x if x & md::MARK != 0 => Some(c.accent.alpha(0.3)),
+                    x if x & md::TAG != 0 => Some(c.accent.alpha(0.16)),
+                    _ => None,
+                };
+                if let Some(col) = col {
+                    for r in b.text.boxes(n, n + l) {
+                        self.p.fill(r.offset(x, y).inset(-2.0, 2.5), 5.0, col);
+                    }
+                }
+                n += l;
+            }
+            let mark = b.mark().offset(p.x, -top);
+            match (&b.lead, b.kind) {
+                (Some(_), Kind::Quote) => self.p.fill(rect(p.x + 2.0, y, 3.0, b.h - b.top), 1.5, c.accent),
+                (Some(_), Kind::Bullet) => self.p.circle(mark.cx() + 2.0, mark.cy() + 0.5, 2.6, c.dim),
+                (Some(s), Kind::Number) => self.right(s.trim(), rect(mark.x - 20.0, y, 38.0, 25.0), 14.0, c.dim),
+                (Some(_), Kind::Task(done)) => {
+                    if done {
+                        self.p.fill(mark, 5.0, c.accent);
+                        self.p.icon(g::CHECK, mark, 11.0, c.on_accent);
+                    } else {
+                        self.p.stroke(mark.inset(0.75, 0.75), 4.5, 1.5, c.dim);
+                    }
+                }
+                _ => {}
+            }
+            if b.kind == Kind::Rule && (p.read || i != caret) {
+                self.p.fill(rect(p.x, y + 12.0, p.w, 1.0), 0.0, c.line);
+            }
+            if let Some(f) = &b.picture {
+                let modified = std::fs::metadata(f).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
+                let e = Entry { name: f.file_name().unwrap_or_default().to_string_lossy().into_owned(), path: f.clone(), modified, ..Default::default() };
+                self.picture(&e, rect(p.x, y + 4.0, p.w, b.h - b.top - 12.0), 1.0, 10.0);
+                continue;
+            }
+            let done = b.kind == Kind::Task(true);
+            self.p.rich(&b.text, x, y, |n| {
+                let k = b.looks[n];
+                match k.bits {
+                    x if x & md::SIGN != 0 => c.faint,
+                    _ if k.link > 0 => match &b.links[k.link as usize - 1] {
+                        // Nobody has written that one yet.
+                        Link::Note(to) if st.vault.find(to, here).is_none() => c.accent.alpha(0.6),
+                        _ => c.accent,
+                    },
+                    x if x & md::TAG != 0 => c.accent,
+                    _ if done || b.kind == Kind::Quote || b.kind == Kind::Fence => c.dim,
+                    _ => c.text,
+                }
+            });
+        }
+        if p.note.lines.len() == 1 && p.note.lines[0].is_empty() && top == 0.0 {
+            self.text(if p.read { "Nothing is written here yet." } else { "Write something" }, rect(p.x, 12.0, p.w, 25.0), 15.0, 400, c.faint);
+        }
+    }
+    fn note_details(&mut self, p: &Page, path: &Path, mut a: Rect) {
+        let c = self.st.pal;
+        let head = a.cut_top(56.0);
+        self.text("Linked from", head, 16.0, 600, c.text);
+        let back = self.st.vault.back(path);
+        if back.is_empty() {
+            let r = a.cut_top(24.0);
+            self.text("No other note links here yet.", r, 13.0, 400, c.faint);
+        }
+        let all = back.len();
+        // Some room stays for the headings.
+        let room = ((a.h * 0.6 / 52.0) as usize).max(1);
+        for (from, line) in back.into_iter().take(room) {
+            let r = a.cut_top(52.0);
+            self.spot(rect(r.x - 10.0, r.y, r.w + 20.0, 48.0), 10.0, Act::Go(Place::Note(from.clone())));
+            self.p.icon(g::NOTE, rect(r.x, r.y + 5.0, 18.0, 18.0), 14.0, c.dim);
+            self.text(&vault::name(&from), rect(r.x + 28.0, r.y + 5.0, r.w - 28.0, 18.0), 13.5, 600, c.text);
+            self.text(&line, rect(r.x + 28.0, r.y + 24.0, r.w - 28.0, 18.0), 12.0, 400, c.dim);
+        }
+        if all > room {
+            let r = a.cut_top(24.0);
+            self.text(&format!("and {} more", all - room), rect(r.x + 28.0, r.y, r.w - 28.0, r.h), 12.0, 400, c.faint);
+        }
+        if p.outline.is_empty() {
+            return;
+        }
+        a.cut_top(12.0);
+        let r = a.cut_top(1.0);
+        self.p.fill(r, 0.0, c.line);
+        let r = a.cut_top(46.0);
+        self.text("On this page", r, 16.0, 600, c.text);
+        let least = p.outline.iter().map(|o| o.0).min().unwrap_or(1);
+        for (deep, text, line) in &p.outline {
+            if a.h < 40.0 {
+                break;
+            }
+            let r = a.cut_top(30.0);
+            self.spot(rect(r.x - 10.0, r.y, r.w + 20.0, r.h), 9.0, Act::Line(*line));
+            let by = (deep - least) as f32 * 14.0;
+            self.text(text, rect(r.x + by, r.y, r.w - by, r.h), 13.0, 400, if *deep == least { c.text } else { c.dim });
+        }
     }
 
     pub fn menu(&mut self, items: &[Item]) {
@@ -806,6 +1015,15 @@ pub fn note_width(note: &(String, bool), measure: impl Fn(&str, f32, u16) -> f32
 
 /// What can be done to everything that is selected.
 fn pill_acts(st: &State) -> Vec<(char, &'static str, Act)> {
+    if st.page().is_some() {
+        return vec![
+            (g::BOLD, "Bold", Act::Around("**")),
+            (g::ITALIC, "Italic", Act::Around("*")),
+            (g::CODE, "Code", Act::Around("`")),
+            (g::LINK, "Link", Act::NoteLink),
+            (g::TASK, "Task", Act::Task),
+        ];
+    }
     let sel = st.tab().selected();
     let mut v = vec![(g::OPEN, "Open", Act::Open), (g::COPY, "Copy", Act::Copy)];
     if sel.iter().all(|e| st.loose(e)) {
@@ -821,12 +1039,15 @@ fn pill_acts(st: &State) -> Vec<(char, &'static str, Act)> {
 }
 
 fn chosen_words(st: &State) -> String {
+    if let Some(p) = st.page() {
+        return count(p.words, "word", "words");
+    }
     format!("{} selected", st.tab().sel.len())
 }
 /// `measure` gives the width of a text by its size and weight.
 pub fn pill_width(st: &State, words: bool, measure: impl Fn(&str, f32, u16) -> f32) -> f32 {
     let all: f32 = pill_acts(st).iter().map(|p| if words { measure(p.1, 13.0, 400) + 44.0 } else { 40.0 }).sum();
-    16.0 + 10.0 + measure(&chosen_words(st), 13.0, 600) + 12.0 + 8.0 + all + 36.0
+    16.0 + 10.0 + measure(&chosen_words(st), 13.0, 600) + 12.0 + 8.0 + all + if st.page().is_some() { 0.0 } else { 36.0 }
 }
 
 pub struct Item {

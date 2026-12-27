@@ -1,9 +1,9 @@
 # Smooth Explorer: features
 
-What Windows Explorer does, in the order it gets built. Notes come after all of it.
+What Windows Explorer does, and notes.
 
 `[x]` works, `[~]` works in part (what is missing is named). Windows itself does everything that changes a file.
-Run it: `cargo build -p smooth-explorer --profile fast`, then `target\fast\smooth-files.exe [folder]`. How it looks: [islands.png](islands.png).
+Run it: `cargo build -p smooth-explorer --profile fast`, then `target\fast\smooth-files.exe [folder]`. How it looks: [islands.png](islands.png), [notes.png](notes.png).
 
 ## 1. Browse
 - [x] Resizable window: maximise, several windows, remembers size and place
@@ -32,14 +32,14 @@ Run it: `cargo build -p smooth-explorer --profile fast`, then `target\fast\smoot
 - [ ] Map network drives, eject, format; restore and empty Recycle Bin
 
 ## 4. Belong to the system
-- [ ] Win+E and "Open folder" from other programs, both optional and reversible
+- [~] Folders from Smooth's search, Win+E and other programs open here; optional, reversible, for one user. Missing: "Show in folder" of programs that ask Windows Explorer by name
 - [ ] Every Explorer keyboard shortcut; screen readers; light, dark, contrast themes
 - [ ] Long paths, Unicode names, folders of 100,000 files
 
-## 5. Notes, last
-- [ ] Markdown editor with live formatting, Edit and Read
-- [ ] `[[links]]`, backlinks, tags, graph
-- [ ] Plain `.md` files on disk, usable in Obsidian at the same time
+## 5. Notes
+- [~] Markdown editor with live formatting, Edit and Read, find, autosave; a note that another program changed meanwhile is never overwritten. Missing: tables as tables, folding, spelling, replace, typing helpers for Asian languages
+- [~] `[[links]]` that open or make a note, backlinks, outline. Missing: links that follow a renamed note, suggestions while typing, going to a heading, a list of tags, graph
+- [x] Plain `.md` files on disk, usable in Obsidian at the same time
 
 ## Out of scope
 - Replacing the desktop, or the open and save dialogs of other programs
