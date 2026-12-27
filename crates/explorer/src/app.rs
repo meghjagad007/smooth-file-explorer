@@ -1,0 +1,1945 @@
+//! The program behind the window: what happens, and what has to be drawn because of it.
+use crate::disk::{self, Link, Msg, Pictures, Watch};
+use crate::drag::{how, How, Wish};
+use crate::model::*;
+use crate::ops::{self, Job, Outcome, Undo};
+use crate::view::*;
+use smooth_compose::glass::{fade, go};
+use smooth_compose::parts::{soft_edges, Caret, Frame};
+use smooth_compose::{Backdrop, Bitmap, Gfx, Glass, GlassStyle, Layer, Shape};
+use smooth_core::color::{Color, Palette};
+use smooth_core::config::{Clock, Config, Glass as Kind, MotionSpeed, MotionStyle, Theme};
+use smooth_core::edit::{Move, TextBox};
+use smooth_core::{rect, store, Rect};
+use smooth_motion::{Animated, Motion, Speed, Spring, Style};
+use smooth_platform::clipboard::{self, Clip};
+use smooth_platform::util;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+use windows::core::*;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::*;
+use windows_numerics::{Vector2, Vector3};
+
+/// What only the window can do, once nobody is in the middle of anything.
+pub enum Cmd {
+    Minimise,
+    Maximise,
+    Quit,
+    Title(String),
+    Open(String),
+    Reveal(String),
+    Properties(String),
+    Clip(Clip),
+    /// Files to paste somewhere, and whether they are to leave where they are.
+    Files(Vec<String>, bool),
+    /// Take files along with the pointer, and whether they may leave where they are.
+    Drag(Vec<String>, bool),
+    /// Whatever other programs gave us is not needed any more.
+    LetGo,
+    Capture(bool),
+    Cursor(bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hit {
+    Caption,
+    Maximise,
+    Client,
+}
+
+/// What the mouse holds.
+enum Down {
+    Spot(Isle, usize),
+    Text(Field),
+    /// A file, where it was taken, and whether the others are only let go of once it turns out to be a click.
+    Item(usize, (f32, f32), Option<Mods>),
+    /// Where the frame starts, in the coordinates of the files, and what was selected before.
+    Band((f32, f32), BTreeSet<usize>),
+    /// How far below the top of the bar it was taken.
+    Bar(f32),
+}
+
+/// Units of the files painted at a time.
+const TILE: f32 = 420.0;
+/// Room at the end, so that the pill does not lie on the last files.
+const TAIL: f32 = 76.0;
+
+struct Panel {
+    glass: Glass,
+    /// Moves with the glass; everything of the island is in here.
+    root: ContainerVisual,
+    layer: Layer,
+    hover: Frame,
+    spots: Vec<Spot>,
+    /// In units, where it rests.
+    at: Rect,
+}
+
+impl Panel {
+    fn new(gfx: &Rc<Gfx>, parent: &ContainerVisual, style: &GlassStyle, pal: &Palette, over: bool) -> Result<Panel> {
+        const FAR: (f32, f32) = (16384.0, 16384.0);
+        let glass = Glass::new(gfx, FAR)?;
+        if over {
+            glass.over()?;
+        }
+        glass.style(style, pal)?;
+        let root = gfx.compositor.CreateContainerVisual()?;
+        glass.pin(&root, FAR.0, FAR.1)?;
+        glass.content.Children()?.InsertAtTop(&root)?;
+        let layer = gfx.layer()?;
+        let hover = Frame::new(gfx, FAR, 0.0, pal.glow)?;
+        root.Children()?.InsertAtTop(&hover.visual)?;
+        root.Children()?.InsertAtTop(&layer.visual)?;
+        parent.Children()?.InsertAtTop(&glass.root)?;
+        Ok(Panel { glass, root, layer, hover, spots: vec![], at: Rect::default() })
+    }
+    fn spot_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.spots.iter().rposition(|s| s.r.contains(x, y))
+    }
+}
+
+struct Files {
+    clip: ContainerVisual,
+    scroller: ContainerVisual,
+    tiles: BTreeMap<usize, Strip>,
+    /// Shown instead of files when there are none.
+    none: Layer,
+    empty: Option<bool>,
+    hover: Frame,
+    band: Frame,
+    bar: Frame,
+    scroll: Animated,
+}
+
+/// A piece of the files, painted as a whole.
+struct Strip {
+    layer: Layer,
+    /// Pictures that were not there yet.
+    missed: HashSet<disk::Key>,
+    stale: bool,
+}
+
+/// Files held over the window.
+struct Held {
+    files: Vec<PathBuf>,
+    loose: bool,
+    at: (f32, f32),
+    /// Where they would go, and how.
+    aim: Option<(PathBuf, How)>,
+    /// The tab they are over, and since when.
+    tab: Option<(usize, Instant)>,
+}
+/// How long files are held over a tab before it opens.
+const TAB_WAIT: Duration = Duration::from_millis(600);
+
+struct Menu {
+    panel: Panel,
+    items: Vec<Item>,
+}
+
+pub struct App {
+    pub cmds: Vec<Cmd>,
+    /// Milliseconds after which `tick` wants to be called.
+    pub wait: Option<u32>,
+    /// The pointer is over something to type in.
+    pub over_text: bool,
+    /// How wide the pill is decides whether it has words.
+    pill_words: bool,
+    win: isize,
+    st: State,
+    gfx: Rc<Gfx>,
+    link: Link,
+    _target: DesktopWindowTarget,
+    root: ContainerVisual,
+    style: GlassStyle,
+    lifted: GlassStyle,
+    panels: Vec<(Isle, Panel)>,
+    files: Files,
+    menu: Option<Menu>,
+    leaving: Vec<(Instant, Panel)>,
+    caret: Caret,
+    dpi: f32,
+    /// Pixels for one unit.
+    k: f32,
+    /// Of the window, in pixels.
+    size: (i32, i32),
+    dirty: HashSet<Isle>,
+    /// The files have to be painted again, or everything placed again.
+    redo: bool,
+    relay: bool,
+    placed: bool,
+    down: Option<Down>,
+    held: Option<Held>,
+    mouse: Option<(f32, f32)>,
+    watch: Option<Watch>,
+    tickets: u64,
+    /// The next listing is of a place just entered.
+    fresh: bool,
+    typed: (String, Instant),
+    high: u16,
+    title: String,
+    side_high: f32,
+    /// Where the text starts that is being typed, inside its island.
+    text_x: f32,
+    /// When `tick` is needed.
+    due: Vec<Instant>,
+    note_end: Instant,
+    undo: Vec<Undo>,
+    /// Jobs that have not ended yet.
+    busy: usize,
+    /// The window was closed, but there is work to finish.
+    closing: bool,
+    /// What gets a new name. A new folder first has to be listed.
+    naming: Option<PathBuf>,
+    name_new: Option<PathBuf>,
+    /// Bring what is selected into view once it is listed.
+    show: bool,
+    /// The clipboard as it was when files were cut.
+    cut: u32,
+}
+
+fn kept_file() -> PathBuf {
+    util::data_dir().join("explorer.json")
+}
+fn quick(s: Option<Spring>) -> Option<Spring> {
+    s.map(|s| Spring::new(s.omega, 1.0))
+}
+/// The old short names are not what files are called.
+fn whole(p: Place) -> Place {
+    match p {
+        Place::Folder(f) => Place::Folder(ops::long(&f)),
+        p => p,
+    }
+}
+/// `%APPDATA%` and the like.
+fn expand(s: &str) -> String {
+    let mut out = s.to_string();
+    for part in s.split('%').skip(1).step_by(2) {
+        if let Ok(v) = std::env::var(part) {
+            out = out.replace(&format!("%{part}%"), &v);
+        }
+    }
+    out
+}
+
+impl App {
+    pub fn kept() -> Kept {
+        store::load(&kept_file())
+    }
+    pub fn keep(&mut self, window: [i32; 4], maximised: bool) {
+        self.st.kept.window = Some(window);
+        self.st.kept.maximised = maximised;
+        self.st.kept.place = self.st.tab().place.text();
+        let _ = store::save(&kept_file(), &self.st.kept);
+    }
+
+    pub fn new(win: HWND, dpi: f32, kept: Kept, at: Option<String>) -> Result<App> {
+        let gfx = Gfx::new()?;
+        let link = Link::new(win);
+        let c = &gfx.compositor;
+        let target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(win, false)? };
+        let root = c.CreateContainerVisual()?;
+        target.SetRoot(&root)?;
+        let pal = Palette::new(true, Color::parse(&kept.accent).unwrap_or(Color::WHITE), 0.62);
+        let plain = |s: f32| GlassStyle::new(&gfx, Backdrop::Solid, dpi, s);
+        let (style, lifted) = (plain(1.0)?, plain(1.0)?);
+        let mut panels = vec![];
+        for i in [Isle::Tabs, Isle::Address, Isle::Search, Isle::Buttons, Isle::Side, Isle::Details, Isle::Files, Isle::Pill, Isle::Note, Isle::Name] {
+            panels.push((i, Panel::new(&gfx, &root, &style, &pal, floats(i))?));
+        }
+        let host = &panels.iter().find(|p| p.0 == Isle::Files).unwrap().1;
+        let (clip, scroller) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?);
+        clip.SetClip(&c.CreateInsetClip()?)?;
+        host.root.Children()?.InsertAtTop(&clip)?;
+        const FAR: (f32, f32) = (16384.0, 16384.0);
+        let files = Files {
+            none: gfx.layer()?,
+            empty: None,
+            hover: Frame::new(&gfx, FAR, 0.0, pal.glow)?,
+            band: Frame::new(&gfx, FAR, 0.0, pal.accent.alpha(0.2))?,
+            bar: Frame::new(&gfx, FAR, 0.0, pal.faint)?,
+            tiles: BTreeMap::new(),
+            scroll: Animated::new(0.0),
+            clip,
+            scroller,
+        };
+        let kids = files.clip.Children()?;
+        kids.InsertAtTop(&files.hover.visual)?;
+        kids.InsertAtTop(&files.scroller)?;
+        kids.InsertAtTop(&files.none.visual)?;
+        kids.InsertAtTop(&files.band.visual)?;
+        kids.InsertAtTop(&files.bar.visual)?;
+        let caret = Caret::new(&gfx, pal.text)?;
+        caret.visual.SetIsVisible(false)?;
+        root.Children()?.InsertAtTop(&caret.visual)?;
+
+        let place = whole(Place::parse(&expand(&at.unwrap_or_else(|| kept.place.clone()))));
+        let known = disk::known().into_iter().map(|(name, path)| Entry { name: name.into(), path, dir: true, ..Default::default() }).collect();
+        let pics = RefCell::new(Pics::new(Pictures::new(&link)));
+        let motion = Motion { style: Style::Springy, speed: Speed::Normal, reduced: false };
+        let mut a = App {
+            cmds: vec![],
+            wait: None,
+            over_text: false,
+            pill_words: false,
+            win: util::id(win),
+            st: State {
+                tabs: vec![Tab::new(place)],
+                now: 0,
+                kept,
+                pal,
+                motion,
+                h24: true,
+                clock: util::local_now(),
+                drives: vec![],
+                known,
+                edit: None,
+                note: None,
+                cut: HashSet::new(),
+                firm: ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "USERPROFILE", "PUBLIC", "APPDATA", "LOCALAPPDATA"]
+                    .iter()
+                    .filter_map(std::env::var_os)
+                    .map(PathBuf::from)
+                    .collect(),
+                hover: None,
+                maximised: false,
+                side_scroll: 0.0,
+                pics,
+            },
+            gfx,
+            link,
+            _target: target,
+            root,
+            style,
+            lifted,
+            panels,
+            files,
+            menu: None,
+            leaving: vec![],
+            caret,
+            dpi,
+            k: dpi,
+            size: (0, 0),
+            dirty: HashSet::new(),
+            redo: false,
+            relay: true,
+            placed: false,
+            down: None,
+            held: None,
+            mouse: None,
+            watch: None,
+            tickets: 0,
+            fresh: true,
+            typed: (String::new(), Instant::now()),
+            high: 0,
+            title: String::new(),
+            side_high: 0.0,
+            text_x: 0.0,
+            due: vec![],
+            note_end: Instant::now(),
+            undo: vec![],
+            busy: 0,
+            closing: false,
+            naming: None,
+            name_new: None,
+            show: false,
+            cut: 0,
+        };
+        a.look(false);
+        a.load();
+        disk::look_up_drives(&a.link);
+        Ok(a)
+    }
+
+    fn panel(&self, i: Isle) -> &Panel {
+        if let (Isle::Menu, Some(m)) = (i, &self.menu) {
+            return &m.panel;
+        }
+        &self.panels.iter().find(|p| p.0 == i).unwrap().1
+    }
+    fn panel_mut(&mut self, i: Isle) -> &mut Panel {
+        if let (Isle::Menu, Some(m)) = (i, &mut self.menu) {
+            return &mut m.panel;
+        }
+        &mut self.panels.iter_mut().find(|p| p.0 == i).unwrap().1
+    }
+    fn all_dirty(&mut self) {
+        self.dirty.extend(self.panels.iter().map(|p| p.0));
+        self.redo = true;
+    }
+    fn after(&mut self, ms: u32) {
+        self.due.push(Instant::now() + Duration::from_millis(ms as u64));
+        self.wake();
+    }
+    fn wake(&mut self) {
+        self.wait = self.due.iter().min().map(|t| t.saturating_duration_since(Instant::now()).as_millis() as u32 + 1);
+    }
+
+    /// Colours, glass and movement: the ones chosen in Smooth, which this belongs to.
+    pub fn look(&mut self, again: bool) {
+        let sys = util::system_look();
+        let cfg = std::fs::read_to_string(util::data_dir().join("config.toml")).map(|t| Config::parse(&t)).unwrap_or_default();
+        let dark = match cfg.look.theme {
+            Theme::Dark => true,
+            Theme::Light => false,
+            Theme::Auto => sys.dark,
+        };
+        let accent = match cfg.look.accent.as_str() {
+            "windows" => sys.accent.map(|c| smooth_core::color::readable(smooth_core::color::rgb(c))),
+            c => Color::parse(c),
+        };
+        let pal = Palette::new(dark, accent.or_else(|| Color::parse(&self.st.kept.accent)).unwrap_or(Color::WHITE), cfg.look.tint);
+        self.st.pal = pal;
+        self.st.motion = Motion {
+            style: if cfg.look.style == MotionStyle::Calm { Style::Calm } else { Style::Springy },
+            speed: match cfg.look.speed {
+                MotionSpeed::Relaxed => Speed::Relaxed,
+                MotionSpeed::Normal => Speed::Normal,
+                MotionSpeed::Snappy => Speed::Snappy,
+            },
+            reduced: !sys.animations,
+        };
+        self.st.h24 = match cfg.general.clock {
+            Clock::Auto => sys.h24,
+            Clock::H24 => true,
+            Clock::H12 => false,
+        };
+        self.k = self.dpi * cfg.general.size.factor();
+        self.gfx.shared.set_family(&cfg.look.font);
+        let solid = !sys.transparency || cfg.look.glass == Kind::Solid;
+        let backdrop = || if solid { Backdrop::Solid } else { Backdrop::Live };
+        let strength = if dark { 0.8 } else { 0.4 };
+        let made = GlassStyle::reaching(&self.gfx, backdrop(), self.k, strength, MARGIN).and_then(|s| Ok((s, GlassStyle::new(&self.gfx, backdrop(), self.k, strength)?)));
+        if let Ok((s, l)) = made {
+            (self.style, self.lifted) = (s, l);
+        }
+        for (i, p) in &self.panels {
+            let _ = p.glass.style(if floats(*i) { &self.lifted } else { &self.style }, &pal);
+            let _ = p.hover.color(&self.gfx, pal.glow);
+        }
+        let f = &self.files;
+        let _ = f.hover.color(&self.gfx, pal.glow);
+        let _ = f.band.color(&self.gfx, pal.accent.alpha(0.2));
+        let _ = f.bar.color(&self.gfx, pal.faint);
+        self.close_menu();
+        self.all_dirty();
+        self.relay = true;
+        if accent.is_none() && (!again || !self.st.kept.accent.is_empty()) {
+            disk::accent(&self.link, util::cursor());
+        }
+    }
+    pub fn scaled(&mut self, dpi: f32) {
+        self.dpi = dpi;
+        self.look(true);
+    }
+    pub fn recover(&mut self) {
+        if self.gfx.recover() {
+            self.look(true);
+        }
+    }
+
+    pub fn resized(&mut self, w: i32, h: i32, maximised: bool) {
+        self.size = (w, h);
+        self.st.maximised = maximised;
+        self.placed = false;
+        self.relay = true;
+        self.close_menu();
+        self.all_dirty();
+    }
+    /// The first time the window shows: the islands come up one after the other.
+    pub fn enter(&mut self) {
+        let time = self.st.motion.popover();
+        for (_, p) in self.panels.iter().filter(|p| p.1.glass.visible()) {
+            let r = p.glass.target().rect;
+            let _ = p.glass.pop_in((r.cx(), r.cy()), time * 2);
+        }
+    }
+
+    // ---- places ----
+
+    /// Read the current place again.
+    fn load(&mut self) {
+        self.tickets += 1;
+        let ticket = self.tickets;
+        let t = &mut self.st.tabs[self.st.now];
+        t.ticket = ticket;
+        let place = t.place.clone();
+        self.watch = place.folder().and_then(|p| Watch::new(&self.link, ticket, p));
+        disk::list(&self.link, ticket, place);
+        self.st.clock = util::local_now();
+        let title = format!("{} - Files", self.st.tab().place.title());
+        if title != self.title {
+            self.title = title.clone();
+            self.cmds.push(Cmd::Title(title));
+        }
+    }
+    /// The current tab shows another place now.
+    fn arrived(&mut self) {
+        self.st.pics.borrow_mut().moved_on();
+        self.stop_typing();
+        self.fresh = true;
+        self.load();
+        let at = self.st.tab().scroll;
+        self.scroll_to(at, None);
+        self.relay = true;
+        self.all_dirty();
+    }
+    fn go(&mut self, p: Place) {
+        if p == self.st.tab().place {
+            self.stop_typing();
+            return self.load();
+        }
+        self.tab_mut().go(p);
+        self.arrived();
+    }
+    /// The buttons on the side of a mouse.
+    pub fn travel(&mut self, back: bool) {
+        let t = self.tab_mut();
+        if if back { t.go_back() } else { t.go_forward() } {
+            self.arrived();
+        }
+    }
+    fn tab_mut(&mut self) -> &mut Tab {
+        &mut self.st.tabs[self.st.now]
+    }
+    fn open_tab(&mut self, p: Place, show: bool) {
+        self.remember_scroll();
+        self.st.tabs.insert(self.st.now + 1, Tab::new(p));
+        self.relay = true;
+        self.dirty.insert(Isle::Tabs);
+        if show {
+            self.st.now += 1;
+            self.arrived();
+        }
+    }
+    fn close_tab(&mut self, i: usize) {
+        if self.st.tabs.len() == 1 {
+            self.cmds.push(Cmd::Quit);
+            return;
+        }
+        self.remember_scroll();
+        self.st.tabs.remove(i);
+        if i < self.st.now || self.st.now == self.st.tabs.len() {
+            self.st.now -= 1;
+        }
+        self.arrived();
+    }
+    fn remember_scroll(&mut self) {
+        let at = self.files.scroll.target();
+        self.tab_mut().scroll = at;
+    }
+    fn arrange(&mut self) {
+        let k = &self.st.kept;
+        let (sort, down, hidden) = (k.sort, k.down, k.hidden);
+        self.tab_mut().arrange(sort, down, hidden);
+        self.relay = true;
+        self.dirty.extend([Isle::Files, Isle::Details, Isle::Pill]);
+    }
+
+    /// Threads have something to tell.
+    pub fn news(&mut self) {
+        for m in self.link.take() {
+            match m {
+                Msg::Listed(ticket, list) => {
+                    let k = &self.st.kept;
+                    let (sort, down, hidden) = (k.sort, k.down, k.hidden);
+                    let now = self.st.now;
+                    let Some(i) = self.st.tabs.iter().position(|t| t.ticket == ticket) else { continue };
+                    self.st.tabs[i].fill(list, sort, down, hidden);
+                    if i != now {
+                        continue;
+                    }
+                    self.relay = true;
+                    self.dirty.extend([Isle::Files, Isle::Details, Isle::Pill]);
+                    if let Some(p) = self.name_new.take() {
+                        self.start_name(p);
+                    }
+                    if std::mem::take(&mut self.show) {
+                        if let Some(f) = self.st.tab().focus {
+                            // The new number of rows counts, not the old one.
+                            self.lay();
+                            self.reveal(f, None);
+                        }
+                    }
+                    if std::mem::take(&mut self.fresh) {
+                        let time = self.st.motion.content_in();
+                        let _ = fade(&self.files.scroller, Some(0.0), 1.0, time, Duration::ZERO);
+                        if let Some(f) = self.st.tab().focus {
+                            self.reveal(f, None);
+                        }
+                    }
+                }
+                Msg::Picture(key, made) => {
+                    let b = made.map(|p| Bitmap::new(p.w, p.h, p.bgra));
+                    self.st.pics.borrow_mut().put(key.clone(), b);
+                    // Only what was painted without it is painted again.
+                    for t in self.files.tiles.values_mut().filter(|t| t.missed.contains(&key)) {
+                        t.stale = true;
+                    }
+                    self.dirty.extend([Isle::Side, Isle::Details, Isle::Tabs, Isle::Address]);
+                }
+                Msg::Drives(d) => {
+                    self.st.drives = d;
+                    self.dirty.insert(Isle::Side);
+                }
+                Msg::Accent(Some(c)) if c.hex() != self.st.kept.accent => {
+                    self.st.kept.accent = c.hex();
+                    self.look(true);
+                }
+                Msg::Accent(_) => {}
+                Msg::Done(o) => self.done(o),
+                Msg::Changed(ticket) => {
+                    if self.st.tab().ticket == ticket {
+                        self.load();
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- scrolling ----
+
+    fn view(&self) -> Rect {
+        let (r, head) = (self.panel(Isle::Files).at, self.st.head());
+        rect(r.x, r.y + head, r.w, (r.h - head).max(0.0))
+    }
+    fn limit(&self) -> f32 {
+        let v = self.view();
+        let tail = if self.st.tab().sel.is_empty() { 12.0 } else { TAIL };
+        (self.st.grid(v.w).height() + tail - v.h).max(0.0)
+    }
+    fn scroll_to(&mut self, y: f32, on: Option<Spring>) {
+        let y = (y.clamp(0.0, self.limit()) * self.k).round() / self.k;
+        if y == self.files.scroll.target() && on.is_some() {
+            return;
+        }
+        // Everything on the way is painted, so of a long way only the end is travelled.
+        let (now, far) = (Instant::now(), self.view().h * 2.0);
+        let way = y - self.files.scroll.value(now);
+        let from = (on.is_some() && way.abs() > far).then(|| y - far * way.signum());
+        if let Some(f) = from {
+            self.files.scroll.go(now, f, None);
+        }
+        if y != self.files.scroll.target() && self.naming.is_some() {
+            self.stop_typing();
+        }
+        self.files.scroll.go(now, y, on);
+        let _ = go(&self.files.scroller, h!("Offset.Y"), from.map(|f| -f * self.k), -y * self.k, on, Duration::ZERO);
+        let _ = self.files.hover.hide(Duration::ZERO);
+        self.place_bar(on);
+        // What is under the pointer is something else then.
+        self.after(220);
+    }
+    fn place_bar(&mut self, on: Option<Spring>) {
+        let (v, limit) = (self.view(), self.limit());
+        if limit <= 1.0 || self.st.tab().shown.is_empty() {
+            let _ = self.files.bar.hide(self.st.motion.content_out());
+            return;
+        }
+        let r = bar_rect(v.w, v.h, limit, self.files.scroll.target()).scale(self.k);
+        let _ = self.files.bar.go(r, r.w / 2.0, on, self.st.motion.content_in());
+    }
+    /// Bring an item into view.
+    fn reveal(&mut self, i: usize, on: Option<Spring>) {
+        let v = self.view();
+        let r = self.st.grid(v.w).item(i);
+        let at = self.files.scroll.target();
+        let tail = if self.st.tab().sel.is_empty() { 8.0 } else { TAIL - 6.0 };
+        let to = if r.y < at + 4.0 {
+            r.y - 4.0
+        } else if r.bottom() > at + v.h - tail {
+            r.bottom() - v.h + tail
+        } else {
+            return;
+        };
+        self.scroll_to(to, on);
+    }
+    pub fn wheel(&mut self, x: i32, y: i32, by: f32, m: Mods) {
+        let (x, y) = self.units(x, y);
+        self.close_menu();
+        if self.panel(Isle::Side).at.contains(x, y) && self.panel(Isle::Side).glass.visible() {
+            let room = (self.side_high - self.panel(Isle::Side).at.h).max(0.0);
+            let to = (self.st.side_scroll - by * 72.0).clamp(0.0, room);
+            if to != self.st.side_scroll {
+                self.st.side_scroll = to;
+                self.dirty.insert(Isle::Side);
+            }
+        } else if m.ctrl {
+            self.zoom(by.signum());
+        } else {
+            let on = quick(self.st.motion.follow());
+            self.scroll_to(self.files.scroll.target() - by * 110.0, on);
+        }
+    }
+    fn zoom(&mut self, by: f32) {
+        let k = &mut self.st.kept;
+        if !k.grid {
+            k.grid = by > 0.0;
+        } else if by < 0.0 && k.icon <= 48.0 {
+            k.grid = false;
+        } else {
+            k.icon = (k.icon + 24.0 * by).clamp(48.0, 192.0);
+        }
+        self.dirty.insert(Isle::Files);
+        self.relay = true;
+        if let Some(f) = self.st.tab().focus {
+            self.reveal(f, None);
+        }
+    }
+
+    // ---- painting ----
+
+    /// Bring the screen up to date with everything that happened.
+    pub fn flush(&mut self) {
+        if self.size.0 < 1 {
+            return;
+        }
+        if self.relay {
+            self.relay = false;
+            self.lay();
+        }
+        let dirty = std::mem::take(&mut self.dirty);
+        for i in &dirty {
+            if self.panel(*i).glass.visible() {
+                let _ = self.paint(*i);
+            }
+        }
+        let _ = self.paint_files();
+    }
+
+    fn lay(&mut self) {
+        let spring = self.st.motion.panel().filter(|_| self.placed);
+        let n = isles(self.size.0 as f32 / self.k, self.size.1 as f32 / self.k, self.st.tabs.len(), self.st.kept.details);
+        for (i, r) in [
+            (Isle::Tabs, Some(n.tabs)),
+            (Isle::Address, Some(n.address)),
+            (Isle::Search, Some(n.search)),
+            (Isle::Buttons, Some(n.buttons)),
+            (Isle::Side, n.side),
+            (Isle::Files, Some(n.files)),
+            (Isle::Details, n.details),
+        ] {
+            self.settle(i, r, spring);
+        }
+        let v = self.view();
+        let k = self.k;
+        let _ = self.files.clip.SetSize(Vector2 { X: (v.w * k).round(), Y: (v.h * k).round() });
+        let _ = self.files.clip.SetOffset(Vector3 { X: 0.0, Y: (self.st.head() * k).round(), Z: 0.0 });
+        self.files.tiles.clear();
+        self.redo = true;
+        let _ = self.files.scroller.Children().and_then(|c| c.RemoveAll());
+        self.scroll_to(self.files.scroll.target(), None);
+        self.lay_pill(true);
+        self.lay_name();
+        self.placed = true;
+    }
+    /// The box for a new name lies where the old one is.
+    fn lay_name(&mut self) {
+        let v = self.view();
+        let at = self.naming.as_ref().and_then(|p| (0..self.st.tab().shown.len()).find(|&i| self.st.tab().item(i).is_some_and(|e| e.path == *p)));
+        let r = at.zip(self.st.edit.as_ref().filter(|e| e.0 == Field::Name)).map(|(i, (_, t))| {
+            let r = self.st.grid(v.w).item(i).offset(v.x, v.y - self.files.scroll.target());
+            let w = (self.gfx.shared.measure(&t.text, 14.0, 400, None).0 + 36.0).clamp(if self.st.kept.grid { r.w + 16.0 } else { 260.0 }, 460.0_f32.min(v.w - 16.0));
+            let (x, y) = if self.st.kept.grid { (r.cx() - w / 2.0, r.y + self.st.kept.icon + 8.0) } else { (r.x + 30.0, r.cy() - 18.0) };
+            rect(x.clamp(v.x + 8.0, v.right() - w - 8.0), y.min(v.bottom() - 44.0), w, 36.0)
+        });
+        let on = quick(self.st.motion.follow());
+        self.settle(Isle::Name, r, on);
+    }
+    fn lay_note(&mut self) {
+        let v = self.view();
+        let sh = self.gfx.shared.clone();
+        let above = if self.st.tab().sel.is_empty() { 14.0 } else { 14.0 + PILL_HEIGHT + 10.0 };
+        let r = self.st.note.as_ref().map(|n| {
+            let w = note_width(n, |s, size, weight| sh.measure(s, size, weight, None).0).min(v.w - 24.0);
+            rect(v.cx() - w / 2.0, v.bottom() - NOTE_HEIGHT - above, w, NOTE_HEIGHT)
+        });
+        let on = self.st.motion.panel();
+        self.settle(Isle::Note, r, on);
+        self.dirty.insert(Isle::Note);
+    }
+    /// Say something for a moment.
+    fn say(&mut self, text: String, undo: bool) {
+        const LONG: Duration = Duration::from_secs(7);
+        self.st.note = Some((text, undo));
+        self.note_end = Instant::now() + LONG;
+        self.after(LONG.as_millis() as u32);
+        self.lay_note();
+    }
+    /// The pill with what can be done to the selection. It floats over the files.
+    fn lay_pill(&mut self, moved: bool) {
+        let v = self.view();
+        let sh = self.gfx.shared.clone();
+        let wide = |words| pill_width(&self.st, words, |s, size, weight| sh.measure(s, size, weight, None).0);
+        let (full, short) = (wide(true), wide(false));
+        self.pill_words = full < v.w - 24.0;
+        let w = if self.pill_words { full } else { short };
+        let r = rect(v.cx() - w / 2.0, v.bottom() - PILL_HEIGHT - 14.0, w, PILL_HEIGHT);
+        let on = self.st.motion.panel().filter(|_| !moved && self.panel(Isle::Pill).glass.visible());
+        let want = !self.st.tab().sel.is_empty();
+        self.settle(Isle::Pill, want.then_some(r), on);
+        self.lay_note();
+    }
+    fn settle(&mut self, i: Isle, r: Option<Rect>, on: Option<Spring>) {
+        let (k, motion) = (self.k, self.st.motion);
+        let p = self.panel_mut(i);
+        let Some(r) = r else {
+            if p.glass.visible() {
+                let _ = p.glass.pop_out(motion.content_out());
+                p.spots.clear();
+                self.after(200);
+            }
+            return;
+        };
+        let px = rect((r.x * k).round(), (r.y * k).round(), (r.w * k).round(), (r.h * k).round());
+        let shown = p.glass.visible();
+        let resized = p.at.w != r.w || p.at.h != r.h;
+        p.at = r;
+        let radius = if matches!(i, Isle::Tabs | Isle::Address | Isle::Search | Isle::Buttons | Isle::Pill | Isle::Note) {
+            r.h / 2.0
+        } else if i == Isle::Name {
+            12.0
+        } else {
+            22.0
+        };
+        let _ = p.glass.move_to(Shape { rect: px, radius: radius * k }, on.filter(|_| shown));
+        if !shown {
+            let low = if matches!(i, Isle::Pill | Isle::Note) { px.bottom() } else { px.cy() };
+            let _ = p.glass.pop_in((px.cx(), low), motion.popover());
+        }
+        if !shown || resized {
+            self.dirty.insert(i);
+        }
+    }
+
+    fn paint(&mut self, i: Isle) -> Result<()> {
+        let at = self.panel(i).at;
+        let (mut spots, mut caret, mut high) = (vec![], None, 0.0);
+        let words = self.pill_words;
+        let mut text_x = 0.0;
+        let items = self.menu.as_ref().map(|m| &m.items[..]).unwrap_or_default();
+        let h = if i == Isle::Files { self.st.head() } else { at.h };
+        self.panel(i).layer.paint(at.w, h, self.k, |p| {
+            let mut b = Board { p, st: &self.st, spots: vec![], caret: None, text_x: 0.0 };
+            match i {
+                Isle::Tabs => b.tabs(),
+                Isle::Address => b.address(),
+                Isle::Search => b.search(),
+                Isle::Buttons => b.buttons(),
+                Isle::Side => high = b.side(),
+                Isle::Files => b.head(),
+                Isle::Details => b.details(),
+                Isle::Pill => b.pill(words),
+                Isle::Note => b.note(),
+                Isle::Name => b.name(),
+                Isle::Menu => b.menu(items),
+            }
+            (spots, caret, text_x) = (b.spots, b.caret, b.text_x);
+        })?;
+        self.st.pics.borrow_mut().missed.clear();
+        self.panel_mut(i).spots = spots;
+        if i == Isle::Side {
+            self.side_high = high;
+        }
+        if matches!((i, &self.st.edit), (Isle::Address, Some((Field::Address, _))) | (Isle::Search, Some((Field::Search, _))) | (Isle::Name, Some((Field::Name, _)))) {
+            self.text_x = text_x;
+            if let Some(c) = caret {
+                self.caret.visual.SetIsVisible(true)?;
+                self.caret.visual.SetBrush(&self.gfx.compositor.CreateColorBrushWithColor(smooth_compose::glass::ui_color(self.st.pal.accent))?)?;
+                self.caret.place(c.offset(at.x, at.y).scale(self.k))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Paint the strips of files that can be seen now or on the way to where they are going.
+    fn paint_files(&mut self) -> Result<()> {
+        let all = std::mem::take(&mut self.redo);
+        let v = self.view();
+        let empty = self.st.tab().shown.is_empty();
+        if self.files.empty.replace(empty) != Some(empty) {
+            self.files.none.visual.SetIsVisible(empty)?;
+        }
+        if empty {
+            if all {
+                self.files.none.paint(v.w, v.h, self.k, |p| Board { p, st: &self.st, spots: vec![], caret: None, text_x: 0.0 }.nothing())?;
+            }
+            return Ok(());
+        }
+        if all {
+            self.files.tiles.values_mut().for_each(|t| t.stale = true);
+        }
+        let grid = self.st.grid(v.w);
+        let total = grid.height();
+        let (now, to) = (self.files.scroll.value(Instant::now()), self.files.scroll.target());
+        let (top, bottom) = (now.min(to).max(0.0), (now.max(to) + v.h).min(total));
+        let strip = (TILE * self.k).round();
+        let high = strip / self.k;
+        let (first, last) = ((top / high) as usize, ((bottom - 0.01).max(0.0) / high) as usize);
+        let kids = self.files.scroller.Children()?;
+        // A neighbour on each side stays; it is often needed next.
+        let far: Vec<usize> = self.files.tiles.keys().copied().filter(|i| i + 1 < first || *i > last + 1).collect();
+        for i in far {
+            if let Some(t) = self.files.tiles.remove(&i) {
+                kids.Remove(&t.layer.visual)?;
+            }
+        }
+        for i in first..=last {
+            let y = i as f32 * high;
+            if !self.files.tiles.contains_key(&i) {
+                self.files.tiles.insert(i, Strip { layer: self.gfx.layer()?, missed: HashSet::new(), stale: true });
+            }
+            let Some(t) = self.files.tiles.get_mut(&i).filter(|t| t.stale || t.layer.stale()) else { continue };
+            t.layer.paint(v.w, high.min((total - y).max(1.0)), self.k, |p| Board { p, st: &self.st, spots: vec![], caret: None, text_x: 0.0 }.items(&grid, y, y + high))?;
+            t.missed = self.st.pics.borrow_mut().missed.drain(..).collect();
+            t.stale = false;
+            if t.layer.visual.Parent().is_err() {
+                t.layer.visual.SetOffset(Vector3 { X: 0.0, Y: i as f32 * strip, Z: 0.0 })?;
+                soft_edges(&self.gfx, &t.layer, &self.files.scroller.cast()?, i as f32 * strip, (v.h * self.k).round(), (total + TAIL) * self.k, 18.0 * self.k)?;
+                kids.InsertAtTop(&t.layer.visual)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Time went by.
+    pub fn tick(&mut self) {
+        let now = Instant::now();
+        self.due.retain(|t| *t > now);
+        if self.st.note.is_some() && now >= self.note_end {
+            self.st.note = None;
+            self.lay_note();
+        }
+        let mut again = false;
+        for (_, p) in &self.panels {
+            again |= p.glass.tick(now).is_ok_and(|t| t.is_some());
+        }
+        let root = &self.root;
+        self.leaving.retain(|(end, p)| {
+            if now >= *end {
+                let _ = root.Children().and_then(|c| c.Remove(&p.glass.root));
+            }
+            now < *end
+        });
+        if again || !self.leaving.is_empty() {
+            self.after(100);
+        }
+        self.hold(now);
+        self.wake();
+        if let Some((x, y)) = self.mouse.filter(|_| self.down.is_none()) {
+            self.point_at(x, y);
+        }
+    }
+
+    // ---- the mouse ----
+
+    fn units(&self, x: i32, y: i32) -> (f32, f32) {
+        (x as f32 / self.k, y as f32 / self.k)
+    }
+    /// The topmost island with something at this place, and which of its spots.
+    fn island(&self, x: f32, y: f32) -> Option<(Isle, Option<usize>)> {
+        let menu = self.menu.as_ref().map(|m| (Isle::Menu, &m.panel));
+        let all = menu.into_iter().chain(self.panels.iter().rev().map(|p| (p.0, &p.1)));
+        all.filter(|p| p.1.glass.visible() && p.1.at.contains(x, y)).map(|(i, p)| (i, p.spot_at(x - p.at.x, y - p.at.y))).next()
+    }
+    pub fn under(&self, x: i32, y: i32) -> Hit {
+        let (x, y) = self.units(x, y);
+        if self.menu.is_some() || self.down.is_some() {
+            return Hit::Client;
+        }
+        match self.island(x, y) {
+            None | Some((Isle::Tabs | Isle::Address | Isle::Search | Isle::Buttons, None)) => Hit::Caption,
+            Some((i, Some(n))) if self.panel(i).spots[n].act == Act::Maximise => Hit::Maximise,
+            _ => Hit::Client,
+        }
+    }
+    /// The file at a place in the window.
+    fn file_at(&self, x: f32, y: f32) -> Option<usize> {
+        let v = self.view();
+        if !v.contains(x, y) {
+            return None;
+        }
+        let (fx, fy) = self.in_files(x, y);
+        let grid = self.st.grid(v.w);
+        grid.at(fx, fy).filter(|&i| grid.item(i).inset(if self.st.kept.grid { 5.0 } else { 0.0 }, if self.st.kept.grid { 4.0 } else { 0.0 }).contains(fx, fy))
+    }
+    fn in_files(&self, x: f32, y: f32) -> (f32, f32) {
+        let v = self.view();
+        (x - v.x, y - v.y + self.files.scroll.value(Instant::now()))
+    }
+
+    pub fn moved(&mut self, x: i32, y: i32, m: Mods) {
+        let (x, y) = self.units(x, y);
+        if self.mouse.replace((x, y)) == Some((x, y)) {
+            return;
+        }
+        match self.down.take() {
+            None => self.point_at(x, y),
+            Some(Down::Spot(i, n)) => self.down = Some(Down::Spot(i, n)),
+            Some(Down::Item(f, from, late)) => {
+                // A hand is never quite still.
+                if (x - from.0).abs().max((y - from.1).abs()) < 5.0 {
+                    self.down = Some(Down::Item(f, from, late));
+                    return;
+                }
+                self.cmds.push(Cmd::Capture(false));
+                let sel = self.st.tab().selected();
+                // Drives stay where they are.
+                if self.st.tab().sel.contains(&f) && sel.iter().all(|e| e.space.is_none()) {
+                    let loose = sel.iter().all(|e| self.st.loose(e));
+                    self.cmds.push(Cmd::Drag(self.paths(), loose));
+                }
+            }
+            Some(Down::Text(f)) => {
+                self.caret_to(f, x, true);
+                self.down = Some(Down::Text(f));
+            }
+            Some(Down::Bar(grip)) => {
+                let (v, limit) = (self.view(), self.limit());
+                let bar = bar_rect(v.w, v.h, limit, 0.0);
+                self.scroll_to((y - v.y - grip - bar.y) / (v.h - 12.0 - bar.h).max(1.0) * limit, None);
+                self.down = Some(Down::Bar(grip));
+            }
+            Some(Down::Band(from, was)) => {
+                let v = self.view();
+                // Beyond the edge the files come along.
+                let past = (y - v.bottom()).max(0.0) + (y - v.y).min(0.0);
+                if past != 0.0 {
+                    self.scroll_to(self.files.scroll.target() + past.clamp(-40.0, 40.0), None);
+                }
+                let to = self.in_files(x.clamp(v.x, v.right()), y.clamp(v.y, v.bottom()));
+                let r = rect(from.0.min(to.0), from.1.min(to.1), (from.0 - to.0).abs(), (from.1 - to.1).abs());
+                let mut sel = self.st.grid(v.w).within(r);
+                if m.ctrl {
+                    sel = sel.symmetric_difference(&was).copied().collect();
+                }
+                let scroll = self.files.scroll.target();
+                let shown = rect(r.x, r.y - scroll, r.w.max(1.0), r.h.max(1.0)).scale(self.k);
+                let _ = self.files.band.go(shown, 6.0 * self.k, None, Duration::ZERO);
+                if self.st.tab().sel != sel {
+                    self.tab_mut().sel = sel;
+                    self.chosen();
+                }
+                self.down = Some(Down::Band(from, was));
+            }
+        }
+    }
+    /// Light up what is under the pointer.
+    fn point_at(&mut self, x: f32, y: f32) {
+        let on = quick(self.st.motion.follow());
+        let time = self.st.motion.content_out();
+        let k = self.k;
+        let hit = self.island(x, y);
+        let spot = hit.and_then(|(i, n)| Some((i, n?)));
+        self.over_text = spot.is_some_and(|(i, n)| matches!(self.panel(i).spots[n].act, Act::Edit(_)));
+        if self.st.hover != spot {
+            let was = std::mem::replace(&mut self.st.hover, spot);
+            if let Some((i, _)) = was.filter(|w| spot.is_none_or(|s| s.0 != w.0)) {
+                let _ = self.panel(i).hover.hide(time);
+            }
+            if let Some((i, n)) = spot {
+                let p = self.panel(i);
+                let s = &p.spots[n];
+                let red = s.act == Act::Quit;
+                let _ = p.hover.color(&self.gfx, if red { self.st.pal.bad.alpha(0.55) } else { self.st.pal.glow });
+                let _ = if s.glow > 0.0 { p.hover.go(s.r.scale(k), s.glow * k, on, time) } else { p.hover.hide(time) };
+            }
+            if [was, spot].iter().flatten().any(|s| s.0 == Isle::Tabs) {
+                self.dirty.insert(Isle::Tabs);
+            }
+        }
+        let file = if matches!(hit, Some((Isle::Files, None))) { self.file_at(x, y) } else { None };
+        let f = &self.files;
+        let _ = match file {
+            Some(i) => {
+                let r = self.st.grid(self.view().w).item(i).offset(0.0, -f.scroll.target());
+                let (r, q) = if self.st.kept.grid { (r.inset(4.0, 3.0), 14.0) } else { (r.inset(0.0, 1.0), 10.0) };
+                f.hover.go(r.scale(k), q * k, on, time)
+            }
+            None => f.hover.hide(time),
+        };
+    }
+    pub fn left(&mut self) {
+        self.mouse = None;
+        if self.down.is_none() {
+            self.point_at(-1e4, -1e4);
+        }
+    }
+    /// The frame of the window was pressed.
+    pub fn elsewhere(&mut self) {
+        self.close_menu();
+        self.leave_typing();
+    }
+
+    pub fn press(&mut self, x: i32, y: i32, m: Mods, twice: bool) {
+        let (x, y) = self.units(x, y);
+        let hit = self.island(x, y);
+        if self.menu.is_some() && !matches!(hit, Some((Isle::Menu, _))) {
+            return self.close_menu();
+        }
+        let Some((i, spot)) = hit else { return };
+        let field = spot.and_then(|n| if let Act::Edit(f) = self.panel(i).spots[n].act { Some(f) } else { None });
+        if field.is_none() {
+            self.leave_typing();
+        }
+        self.cmds.push(Cmd::Capture(true));
+        if let Some(f) = field {
+            if matches!(&self.st.edit, Some((now, _)) if *now == f) {
+                if twice {
+                    self.edit(|t| t.select_all());
+                } else {
+                    self.caret_to(f, x, m.shift);
+                    self.down = Some(Down::Text(f));
+                }
+            } else {
+                self.start_typing(f);
+            }
+            return;
+        }
+        if let Some(n) = spot {
+            let _ = self.panel(i).hover.squeeze(2.0 * self.k, self.st.motion.feedback());
+            self.down = Some(Down::Spot(i, n));
+            return;
+        }
+        if i != Isle::Files {
+            return;
+        }
+        let v = self.view();
+        let limit = self.limit();
+        if limit > 1.0 && x > v.right() - 14.0 && y > v.y {
+            let bar = bar_rect(v.w, v.h, limit, self.files.scroll.target()).offset(v.x, v.y);
+            let grip = if y >= bar.y && y < bar.bottom() { y - bar.y } else { bar.h / 2.0 };
+            self.down = Some(Down::Bar(grip));
+            self.mouse = None;
+            return self.moved((x * self.k) as i32, (y * self.k) as i32, m);
+        }
+        match self.file_at(x, y) {
+            Some(_) if twice && !m.ctrl && !m.shift => self.act(Act::Open),
+            Some(f) => {
+                // All that is selected may be about to go somewhere.
+                let late = self.st.tab().sel.contains(&f) && !m.shift;
+                if !late {
+                    self.tab_mut().click(f, m);
+                    self.chosen();
+                }
+                self.down = Some(Down::Item(f, (x, y), late.then_some(m)));
+            }
+            None if v.contains(x, y) => {
+                let was = if m.ctrl { self.st.tab().sel.clone() } else { BTreeSet::new() };
+                if self.st.tab().sel != was {
+                    self.tab_mut().sel = was.clone();
+                    self.chosen();
+                }
+                self.down = Some(Down::Band(self.in_files(x, y), was));
+            }
+            None => {}
+        }
+    }
+    pub fn release(&mut self, x: i32, y: i32) {
+        let at = self.units(x, y);
+        let down = self.down.take();
+        self.cmds.push(Cmd::Capture(false));
+        match down {
+            Some(Down::Spot(i, n)) => {
+                let _ = self.panel(i).hover.squeeze(0.0, self.st.motion.feedback());
+                let still = self.island(at.0, at.1) == Some((i, Some(n)));
+                if let Some(act) = self.panel(i).spots.get(n).filter(|_| still).map(|s| s.act.clone()) {
+                    self.close_menu();
+                    self.act(act);
+                }
+            }
+            Some(Down::Item(f, _, Some(m))) if self.st.tab().item(f).is_some() => {
+                self.tab_mut().click(f, m);
+                self.chosen();
+            }
+            Some(Down::Band(..)) => _ = self.files.band.hide(self.st.motion.content_out()),
+            _ => {}
+        }
+        if let Some((x, y)) = self.mouse {
+            self.point_at(x, y);
+        }
+    }
+    pub fn lost(&mut self) {
+        if let Some(Down::Band(..)) = self.down.take() {
+            let _ = self.files.band.hide(Duration::ZERO);
+        }
+    }
+    pub fn middle(&mut self, x: i32, y: i32) {
+        let (x, y) = self.units(x, y);
+        let place = match self.island(x, y) {
+            Some((Isle::Files, None)) => self.file_at(x, y).and_then(|i| self.st.tab().item(i)).filter(|e| e.dir).map(|e| Place::Folder(e.path.clone())),
+            Some((i, Some(n))) => match self.panel(i).spots[n].act.clone() {
+                Act::Tab(t) | Act::CloseTab(t) => return self.close_tab(t),
+                Act::Go(p) => Some(p),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(p) = place {
+            self.open_tab(p, false);
+        }
+    }
+
+    // ---- files held over the window ----
+
+    pub fn drag_enter(&mut self, files: Vec<PathBuf>) {
+        self.elsewhere();
+        self.mouse = None;
+        let loose = files.iter().all(|f| self.st.loose_path(f));
+        self.held = Some(Held { files, loose, at: (0.0, 0.0), aim: None, tab: None });
+    }
+    /// The folder at a place in the window.
+    fn folder_at(&self, x: f32, y: f32) -> Option<PathBuf> {
+        let place = match self.island(x, y)? {
+            (Isle::Files, None) => match self.file_at(x, y).and_then(|i| self.st.tab().item(i)) {
+                Some(e) if e.dir => return Some(e.path.clone()),
+                _ => self.st.tab().place.clone(),
+            },
+            (i, Some(n)) => match &self.panel(i).spots[n].act {
+                Act::Tab(t) | Act::CloseTab(t) => self.st.tabs.get(*t)?.place.clone(),
+                Act::Go(p) => p.clone(),
+                Act::Up => self.st.tab().place.parent()?,
+                // The last part of the path is where we are.
+                Act::Edit(Field::Address) => self.st.tab().place.clone(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        place.folder().map(PathBuf::from)
+    }
+    /// Returns what letting go here would do.
+    pub fn drag_over(&mut self, x: i32, y: i32, wish: Wish) -> Option<How> {
+        let (x, y) = self.units(x, y);
+        let to = self.folder_at(x, y);
+        let tab = self.island(x, y).and_then(|(i, n)| match self.panel(i).spots[n?].act {
+            Act::Tab(t) | Act::CloseTab(t) => Some(t),
+            _ => None,
+        });
+        let h = self.held.as_mut()?;
+        h.at = (x, y);
+        let aim = to.and_then(|t| how(&h.files, &t, wish, h.loose).map(|how| (t, how)));
+        if h.tab.map(|t| t.0) != tab {
+            h.tab = tab.map(|t| (t, Instant::now()));
+        }
+        let new = h.aim != aim;
+        h.aim = aim.clone();
+        if new {
+            let what = count(h.files.len(), "item", "items");
+            // Until it is let go.
+            const EVER: Duration = Duration::from_secs(86400);
+            self.st.note = aim.as_ref().map(|(to, how)| (format!("{} {what} to {}", if *how == How::Move { "Move" } else { "Copy" }, Place::Folder(to.clone()).title()), false));
+            self.note_end = Instant::now() + EVER;
+            self.lay_note();
+        }
+        self.light();
+        self.after(30);
+        aim.map(|a| a.1)
+    }
+    /// Light up what the files would go into.
+    fn light(&mut self) {
+        let Some(h) = &self.held else { return };
+        let ((x, y), good) = (h.at, h.aim.is_some());
+        let file = good && self.file_at(x, y).and_then(|i| self.st.tab().item(i)).is_none_or(|e| e.dir);
+        let was = self.st.hover;
+        let on_files = matches!(self.island(x, y), Some((Isle::Files, None)));
+        if good && (file || !on_files) {
+            self.point_at(x, y);
+        } else {
+            self.point_at(-1e4, -1e4);
+        }
+        let strong = self.st.pal.accent.alpha(0.38);
+        let _ = self.files.hover.color(&self.gfx, strong);
+        if let Some((i, _)) = self.st.hover.filter(|_| self.st.hover != was) {
+            let _ = self.panel(i).hover.color(&self.gfx, strong);
+        }
+    }
+    /// Files held still: tabs open, and the list moves along at its ends.
+    fn hold(&mut self, now: Instant) {
+        const EDGE: f32 = 44.0;
+        let Some(h) = &self.held else { return };
+        let (x, y) = h.at;
+        if let Some((t, _)) = h.tab.filter(|(t, since)| *t != self.st.now && now - *since >= TAB_WAIT) {
+            self.act(Act::Tab(t));
+        }
+        let v = self.view();
+        if v.contains(x, y) {
+            let by = (y - v.bottom() + EDGE).max(0.0) + (y - v.y - EDGE).min(0.0);
+            let to = (self.files.scroll.target() + by * 0.5).clamp(0.0, self.limit());
+            if by != 0.0 && to != self.files.scroll.target() {
+                self.scroll_to(to, None);
+                self.light();
+            }
+        }
+        self.after(30);
+    }
+    pub fn drag_end(&mut self) {
+        if self.held.take().is_none() {
+            return;
+        }
+        self.st.note = None;
+        self.lay_note();
+        self.point_at(-1e4, -1e4);
+        let _ = self.files.hover.color(&self.gfx, self.st.pal.glow);
+    }
+    pub fn drag_drop(&mut self) {
+        let what = self.held.as_mut().and_then(|h| Some((std::mem::take(&mut h.files), h.aim.take()?)));
+        self.drag_end();
+        if let Some((from, (to, how))) = what {
+            self.start(match how {
+                How::Copy => Job::Copy { from, to },
+                How::Move => Job::Move { from, to, clip: 0 },
+            });
+        }
+    }
+    pub fn idle(&self) -> bool {
+        self.busy == 0
+    }
+
+    // ---- menus ----
+
+    pub fn context(&mut self, x: i32, y: i32) {
+        let (x, y) = self.units(x, y);
+        self.close_menu();
+        self.leave_typing();
+        if !matches!(self.island(x, y), Some((Isle::Files, None))) || !self.view().contains(x, y) {
+            return;
+        }
+        let items = match self.file_at(x, y) {
+            Some(i) => {
+                if !self.st.tab().sel.contains(&i) {
+                    self.tab_mut().click(i, Mods::default());
+                    self.chosen();
+                }
+                let sel = self.st.tab().selected();
+                let mut v = vec![item(g::OPEN, "Open", "Enter", Act::Open)];
+                if sel.iter().all(|e| e.dir) {
+                    v.push(item(g::TAB, "Open in new tab", "Ctrl Enter", Act::OpenInTab));
+                }
+                v.push(line());
+                let loose = sel.iter().all(|e| self.st.loose(e));
+                if loose {
+                    v.push(item(g::CUT, "Cut", "Ctrl X", Act::Cut));
+                }
+                v.extend([item(g::COPY, "Copy", "Ctrl C", Act::Copy), item(g::LINK, "Copy as path", "Ctrl Shift C", Act::CopyPath), line()]);
+                if loose {
+                    if sel.len() == 1 {
+                        v.push(item(g::RENAME, "Rename", "F2", Act::Rename));
+                    }
+                    v.extend([item(g::DELETE, "Delete", "Del", Act::Delete), line()]);
+                }
+                v.extend([item(g::REVEAL, "Show in Windows Explorer", "", Act::Reveal), item(g::INFO, "Properties", "Alt Enter", Act::Properties)]);
+                v
+            }
+            None => {
+                if !self.st.tab().sel.is_empty() {
+                    self.act(Act::Deselect);
+                }
+                let k = &self.st.kept;
+                let other = if k.grid { item(g::LIST, "Show as a list", "Ctrl Shift 6", Act::Grid(false)) } else { item(g::GRID, "Show as icons", "Ctrl Shift 2", Act::Grid(true)) };
+                let mut v = vec![];
+                if self.st.tab().place.folder().is_some() {
+                    v.push(item(g::NEW_FOLDER, "New folder", "Ctrl Shift N", Act::NewFolder));
+                    if clipboard::has_files() {
+                        v.push(item(g::PASTE, "Paste", "Ctrl V", Act::Paste));
+                    }
+                }
+                if let Some(u) = self.undo.last() {
+                    v.push(item(g::UNDO, u.name(), "Ctrl Z", Act::Undo));
+                }
+                if !v.is_empty() {
+                    v.push(line());
+                }
+                v.extend([item(g::REFRESH, "Refresh", "F5", Act::Refresh), other]);
+                v.push(item(if k.hidden { g::CHECK } else { g::EYE }, "Show hidden files", "Ctrl H", Act::Hidden));
+                if self.st.tab().place.folder().is_some() {
+                    v.extend([line(), item(g::REVEAL, "Open in Windows Explorer", "", Act::Reveal), item(g::INFO, "Properties", "Alt Enter", Act::Properties)]);
+                }
+                v
+            }
+        };
+        self.open_menu(items, x, y);
+    }
+    fn open_menu(&mut self, items: Vec<Item>, x: f32, y: f32) {
+        let sh = self.gfx.shared.clone();
+        let (w, h) = menu_size(&items, |s, size, weight| sh.measure(s, size, weight, None).0);
+        let (ww, wh) = (self.size.0 as f32 / self.k, self.size.1 as f32 / self.k);
+        let r = rect(x.min(ww - w - MARGIN).max(MARGIN), if y + h > wh - MARGIN { (y - h).max(MARGIN) } else { y }, w, h);
+        let Ok(mut panel) = Panel::new(&self.gfx, &self.root, &self.lifted, &self.st.pal, true) else { return };
+        panel.at = r;
+        let px = rect((r.x * self.k).round(), (r.y * self.k).round(), (r.w * self.k).round(), (r.h * self.k).round());
+        let _ = panel.glass.move_to(Shape { rect: px, radius: 15.0 * self.k }, None);
+        let _ = panel.glass.pop_in((x * self.k, y * self.k), self.st.motion.popover());
+        self.menu = Some(Menu { panel, items });
+        self.dirty.insert(Isle::Menu);
+    }
+    fn close_menu(&mut self) {
+        if let Some(m) = self.menu.take() {
+            let time = self.st.motion.content_out();
+            let _ = m.panel.glass.pop_out(time);
+            self.leaving.push((Instant::now() + time, m.panel));
+            self.dirty.remove(&Isle::Menu);
+            if matches!(self.st.hover, Some((Isle::Menu, _))) {
+                self.st.hover = None;
+            }
+            self.after(100);
+        }
+    }
+
+    // ---- doing ----
+
+    /// Something else is selected.
+    fn chosen(&mut self) {
+        self.redo = true;
+        self.dirty.extend([Isle::Details, Isle::Pill]);
+        self.lay_pill(false);
+        self.place_bar(quick(self.st.motion.follow()));
+    }
+    fn paths(&self) -> Vec<String> {
+        let sel = self.st.tab().selected();
+        if sel.is_empty() {
+            return self.st.tab().place.folder().map(|p| p.to_string_lossy().into_owned()).into_iter().collect();
+        }
+        sel.iter().map(|e| e.path.to_string_lossy().into_owned()).collect()
+    }
+
+    fn act(&mut self, a: Act) {
+        match a {
+            Act::Tab(i) => {
+                if i != self.st.now && i < self.st.tabs.len() {
+                    self.remember_scroll();
+                    self.st.now = i;
+                    self.arrived();
+                }
+            }
+            Act::CloseTab(i) => self.close_tab(i),
+            Act::NewTab => self.open_tab(Place::Home, true),
+            Act::Back => self.travel(true),
+            Act::Forward => self.travel(false),
+            Act::Up => {
+                if let Some(p) = self.st.tab().place.parent() {
+                    self.go(p);
+                }
+            }
+            Act::Refresh => {
+                self.load();
+                disk::look_up_drives(&self.link);
+            }
+            Act::Go(p) => self.go(p),
+            Act::Edit(f) => self.start_typing(f),
+            Act::ClearSearch => {
+                self.stop_typing();
+                self.tab_mut().query.clear();
+                self.dirty.insert(Isle::Search);
+                self.arrange();
+            }
+            Act::Minimise => self.cmds.push(Cmd::Minimise),
+            Act::Maximise => self.cmds.push(Cmd::Maximise),
+            Act::Quit => self.cmds.push(Cmd::Quit),
+            Act::SortMenu => {
+                let k = &self.st.kept;
+                let arrow = if k.down { g::DOWN } else { g::RISE };
+                let items =
+                    [("Name", Sort::Name), ("Date modified", Sort::Date), ("Type", Sort::Kind), ("Size", Sort::Size)].map(|(n, s)| item(if k.sort == s { arrow } else { ' ' }, n, "", Act::Sort(s)));
+                let p = self.panel(Isle::Files);
+                if let Some(s) = p.spots.iter().find(|s| s.act == Act::SortMenu) {
+                    let (x, y) = (p.at.x + s.r.x, p.at.y + s.r.bottom() + 4.0);
+                    self.open_menu(items.into(), x, y);
+                }
+            }
+            Act::Sort(s) => {
+                let k = &mut self.st.kept;
+                // Newest and largest first is what one looks for.
+                k.down = if k.sort == s { !k.down } else { matches!(s, Sort::Date | Sort::Size) };
+                k.sort = s;
+                self.arrange();
+            }
+            Act::Grid(on) => {
+                self.st.kept.grid = on;
+                self.arrange();
+                if let Some(f) = self.st.tab().focus {
+                    self.reveal(f, None);
+                }
+            }
+            Act::Details => {
+                self.st.kept.details = !self.st.kept.details;
+                self.dirty.insert(Isle::Files);
+                self.relay = true;
+            }
+            Act::Hidden => {
+                self.st.kept.hidden = !self.st.kept.hidden;
+                self.arrange();
+            }
+            Act::Open => {
+                let sel: Vec<(bool, PathBuf)> = self.st.tab().selected().iter().map(|e| (e.dir, e.path.clone())).collect();
+                if let [(true, p)] = &sel[..] {
+                    return self.go(Place::Folder(p.clone()));
+                }
+                // Enter on a whole folder of files was hardly meant.
+                const MOST: usize = 15;
+                for (dir, p) in sel.into_iter().take(MOST) {
+                    if dir {
+                        self.open_tab(Place::Folder(p), false);
+                    } else {
+                        self.cmds.push(Cmd::Open(p.to_string_lossy().into_owned()));
+                    }
+                }
+            }
+            Act::OpenInTab => {
+                let dirs: Vec<PathBuf> = self.st.tab().selected().iter().filter(|e| e.dir).map(|e| e.path.clone()).collect();
+                dirs.into_iter().rev().take(15).for_each(|p| self.open_tab(Place::Folder(p), false));
+            }
+            Act::Copy => {
+                if !self.st.tab().sel.is_empty() {
+                    self.cmds.push(Cmd::Files(self.paths(), false));
+                    self.say(format!("{} ready to paste", count(self.st.tab().sel.len(), "item", "items")), false);
+                }
+            }
+            Act::Cut => {
+                if self.may_change() {
+                    self.cmds.push(Cmd::Files(self.paths(), true));
+                    self.say(format!("{} ready to move", count(self.st.tab().sel.len(), "item", "items")), false);
+                }
+            }
+            Act::Paste => {
+                let Some(to) = self.st.tab().place.folder().map(PathBuf::from) else { return };
+                if let Some((from, cut)) = clipboard::files(0) {
+                    let from = from.into_iter().map(PathBuf::from).collect();
+                    self.start(if cut { Job::Move { from, to, clip: clipboard::sequence() } } else { Job::Copy { from, to } });
+                }
+            }
+            Act::Rename => {
+                let one = self.st.tab().focus.filter(|f| self.st.tab().sel.contains(f)).and_then(|f| self.st.tab().item(f)).map(|e| e.path.clone());
+                if let Some(p) = one.filter(|_| self.may_change()) {
+                    self.start_name(p);
+                }
+            }
+            Act::Delete => {
+                if self.may_change() {
+                    self.start(Job::Delete { paths: self.paths().into_iter().map(PathBuf::from).collect() });
+                }
+            }
+            Act::NewFolder => {
+                if let Some(dir) = self.st.tab().place.folder().map(PathBuf::from) {
+                    self.start(Job::NewFolder { dir });
+                }
+            }
+            Act::Undo => {
+                self.st.note = None;
+                self.lay_note();
+                if let Some(u) = self.undo.pop() {
+                    self.start(Job::Undo(u));
+                }
+            }
+            Act::CopyPath => {
+                let quoted: Vec<String> = self.paths().iter().map(|p| format!("\"{p}\"")).collect();
+                self.cmds.push(Cmd::Clip(Clip::Text(quoted.join("\r\n"))));
+            }
+            Act::Reveal => {
+                if let Some(p) = self.paths().into_iter().next() {
+                    self.cmds.push(Cmd::Reveal(p));
+                }
+            }
+            Act::Properties => {
+                if let Some(p) = self.paths().into_iter().next() {
+                    self.cmds.push(Cmd::Properties(p));
+                }
+            }
+            Act::Deselect => {
+                self.tab_mut().sel.clear();
+                self.chosen();
+            }
+        }
+    }
+
+    // ---- changing files ----
+
+    fn start(&mut self, job: Job) {
+        self.busy += 1;
+        ops::start(&self.link, self.win, job);
+    }
+    /// Whether what is selected can go somewhere else. Says so if not.
+    fn may_change(&mut self) -> bool {
+        let sel = self.st.tab().selected();
+        let all = sel.iter().all(|e| self.st.loose(e));
+        let any = !sel.is_empty();
+        if !all {
+            self.say("Windows needs this folder where it is".into(), false);
+        }
+        all && any
+    }
+    /// What was cut is moved by now, or something else is in the clipboard.
+    fn forget_cut(&mut self) {
+        if !self.st.cut.is_empty() && clipboard::sequence() != self.cut {
+            self.st.cut.clear();
+            self.redo = true;
+        }
+    }
+    fn done(&mut self, o: Outcome) {
+        self.busy -= 1;
+        self.forget_cut();
+        if self.busy == 0 {
+            self.cmds.push(Cmd::LetGo);
+        }
+        if self.closing && self.busy == 0 {
+            self.cmds.push(Cmd::Quit);
+            return;
+        }
+        let undoable = o.undo.is_some();
+        if let Some(u) = o.undo {
+            const MOST: usize = 50;
+            if self.undo.len() == MOST {
+                self.undo.remove(0);
+            }
+            self.undo.push(u);
+        }
+        if !o.text.is_empty() {
+            self.say(o.text, undoable);
+        }
+        let here = self.st.tab().place.folder().zip(o.dir.as_ref()).is_some_and(|(a, b)| ops::same(a, b));
+        let t = self.tab_mut();
+        if here && !o.made.is_empty() {
+            t.sel.clear();
+            if o.name_it {
+                t.query.clear();
+                self.dirty.insert(Isle::Search);
+                self.name_new = o.made.first().cloned();
+            }
+            self.tab_mut().wanted = o.made.into_iter().collect();
+            self.show = true;
+        }
+        self.load();
+        disk::look_up_drives(&self.link);
+    }
+    /// The window is to go. Work that is under way is finished first.
+    pub fn close(&mut self) -> bool {
+        self.closing = self.busy > 0;
+        !self.closing
+    }
+    /// Files were put in the clipboard, by us.
+    pub fn clipped(&mut self, files: Vec<String>, cut: bool) {
+        self.st.cut = if cut { files.into_iter().map(PathBuf::from).collect() } else { HashSet::new() };
+        self.cut = clipboard::sequence();
+        self.redo = true;
+    }
+    fn start_name(&mut self, p: PathBuf) {
+        self.stop_typing();
+        let Some(e) = self.st.tab().all.iter().find(|e| e.path == p) else { return };
+        let mut t = TextBox::new(&e.name);
+        // What kind of file it is usually stays.
+        let stem = if e.dir { None } else { e.name.rfind('.').filter(|i| *i > 0) };
+        t.place(0, false);
+        t.place(stem.map_or(t.len(), |i| e.name[..i].chars().count()), true);
+        if let Some(i) = (0..self.st.tab().shown.len()).find(|&i| self.st.tab().item(i).is_some_and(|e| e.path == p)) {
+            self.reveal(i, None);
+        }
+        self.naming = Some(p);
+        self.st.edit = Some((Field::Name, t));
+        self.lay_name();
+        self.dirty.insert(Isle::Name);
+    }
+
+    // ---- typing ----
+
+    fn start_typing(&mut self, f: Field) {
+        if f == Field::Address && self.st.edit.as_ref().is_some_and(|e| e.0 == f) {
+            return;
+        }
+        self.stop_typing();
+        let mut t = TextBox::new(&match f {
+            Field::Address => self.st.tab().place.text(),
+            Field::Search => self.st.tab().query.clone(),
+            Field::Name => return,
+        });
+        t.select_all();
+        self.st.edit = Some((f, t));
+        self.dirty.insert(isle_of(f));
+    }
+    fn stop_typing(&mut self) {
+        if let Some((f, _)) = self.st.edit.take() {
+            let _ = self.caret.visual.SetIsVisible(false);
+            self.dirty.insert(isle_of(f));
+            if self.naming.take().is_some() {
+                self.lay_name();
+            }
+        }
+    }
+    /// Something else is clicked. A new name counts then; other text does not.
+    fn leave_typing(&mut self) {
+        if self.naming.is_some() {
+            self.commit();
+        } else {
+            self.stop_typing();
+        }
+    }
+    fn edit(&mut self, change: impl FnOnce(&mut TextBox)) {
+        let Some((f, t)) = &mut self.st.edit else { return };
+        change(t);
+        let (f, text) = (*f, t.text.clone());
+        self.dirty.insert(isle_of(f));
+        if f == Field::Search && self.st.tab().query != text {
+            self.tab_mut().query = text;
+            self.arrange();
+            self.scroll_to(0.0, None);
+        }
+        if f == Field::Name {
+            self.lay_name();
+        }
+    }
+    fn caret_to(&mut self, f: Field, x: f32, select: bool) {
+        let left = self.panel(isle_of(f)).at.x + self.text_x;
+        let sh = self.gfx.shared.clone();
+        self.edit(|t| {
+            let at = sh.char_at(&t.text, 14.0, 400, x - left);
+            t.place(at, select);
+        });
+    }
+    fn commit(&mut self) {
+        let Some((f, t)) = self.st.edit.clone() else { return };
+        let naming = self.naming.clone();
+        self.stop_typing();
+        if let Some(path) = naming {
+            // Windows drops these at the end of a name anyway.
+            let name = t.text.trim().trim_end_matches(['.', ' ']).to_string();
+            if !name.is_empty() && path.file_name().is_none_or(|old| old.to_string_lossy() != name) {
+                self.start(Job::Rename { path, name });
+            }
+            return;
+        }
+        if f == Field::Search {
+            if self.st.tab().focus.is_none() && !self.st.tab().shown.is_empty() {
+                self.tab_mut().click(0, Mods::default());
+                self.chosen();
+            }
+            return;
+        }
+        let place = whole(Place::parse(&expand(&t.text)));
+        match place.folder() {
+            // A share may take long to answer; its listing says if it is not there.
+            Some(p) if !p.starts_with(r"\\") && p.is_file() => {
+                self.cmds.push(Cmd::Open(p.to_string_lossy().into_owned()));
+            }
+            _ => self.go(place),
+        }
+    }
+
+    /// Returns whether the key was for us.
+    pub fn key(&mut self, k: VIRTUAL_KEY, m: Mods) -> bool {
+        if self.menu.is_some() {
+            self.close_menu();
+            if k == VK_ESCAPE {
+                return true;
+            }
+        }
+        let letter = |c: char| k.0 == c as u16;
+        // What works everywhere.
+        match k {
+            VK_F5 => return self.did(Act::Refresh),
+            VK_F4 if !m.alt => return self.did(Act::Edit(Field::Address)),
+            VK_F3 => return self.did(Act::Edit(Field::Search)),
+            VK_LEFT if m.alt => return self.did(Act::Back),
+            VK_RIGHT if m.alt => return self.did(Act::Forward),
+            VK_UP if m.alt => return self.did(Act::Up),
+            VK_RETURN if m.alt => return self.did(Act::Properties),
+            VK_TAB if m.ctrl => {
+                let n = self.st.tabs.len();
+                return self.did(Act::Tab((self.st.now + if m.shift { n - 1 } else { 1 }) % n));
+            }
+            _ if m.alt && !m.ctrl => return letter('D') && self.did(Act::Edit(Field::Address)),
+            _ if m.ctrl && !m.alt => {
+                let act = match k.0 as u8 as char {
+                    'T' => Some(Act::NewTab),
+                    'W' => Some(Act::CloseTab(self.st.now)),
+                    'L' => Some(Act::Edit(Field::Address)),
+                    'F' | 'E' => Some(Act::Edit(Field::Search)),
+                    'H' => Some(Act::Hidden),
+                    'R' => Some(Act::Refresh),
+                    '2' if m.shift => Some(Act::Grid(true)),
+                    '6' if m.shift => Some(Act::Grid(false)),
+                    _ => None,
+                };
+                if let Some(a) = act {
+                    return self.did(a);
+                }
+            }
+            _ => {}
+        }
+        if self.st.edit.is_some() {
+            return self.key_in_text(k, m);
+        }
+        let n = self.st.tab().shown.len() as isize;
+        let v = self.view();
+        let grid = self.st.grid(v.w);
+        let cols = grid.cols as isize;
+        let page = ((v.h / grid.cell.1) as isize - 1).max(1) * cols;
+        let by = match k {
+            VK_LEFT if self.st.kept.grid => -1,
+            VK_RIGHT if self.st.kept.grid => 1,
+            VK_UP => -cols,
+            VK_DOWN => cols,
+            VK_PRIOR => -page,
+            VK_NEXT => page,
+            VK_HOME => -n,
+            VK_END => n,
+            VK_RETURN => return self.did(if m.ctrl { Act::OpenInTab } else { Act::Open }),
+            VK_BACK => return self.did(Act::Back),
+            VK_ESCAPE => {
+                let query = !self.st.tab().query.is_empty();
+                return self.did(if query { Act::ClearSearch } else { Act::Deselect });
+            }
+            VK_SPACE if m.ctrl => {
+                if let Some(f) = self.st.tab().focus {
+                    self.tab_mut().click(f, Mods { ctrl: true, ..m });
+                    self.chosen();
+                }
+                return true;
+            }
+            _ if m.ctrl && letter('A') => {
+                self.tab_mut().sel = (0..n as usize).collect();
+                self.chosen();
+                return true;
+            }
+            VK_F2 => return self.did(Act::Rename),
+            // For good is not offered, so this does nothing instead of something else.
+            VK_DELETE if m.shift => return true,
+            VK_DELETE => return self.did(Act::Delete),
+            _ if m.ctrl && letter('X') => return self.did(Act::Cut),
+            _ if m.ctrl && letter('V') => return self.did(Act::Paste),
+            _ if m.ctrl && letter('Z') => return self.did(Act::Undo),
+            _ if m.ctrl && m.shift && letter('N') => return self.did(Act::NewFolder),
+            _ if m.ctrl && letter('C') => return self.did(if m.shift { Act::CopyPath } else { Act::Copy }),
+            _ => return false,
+        };
+        self.tab_mut().step(by, m);
+        self.chosen();
+        if let Some(f) = self.st.tab().focus {
+            let on = quick(self.st.motion.follow());
+            self.reveal(f, on);
+        }
+        true
+    }
+    fn did(&mut self, a: Act) -> bool {
+        self.act(a);
+        true
+    }
+    fn key_in_text(&mut self, k: VIRTUAL_KEY, m: Mods) -> bool {
+        let by = |a, b| if m.ctrl { b } else { a };
+        let step = match k {
+            VK_LEFT => Some(by(Move::Left, Move::WordLeft)),
+            VK_RIGHT => Some(by(Move::Right, Move::WordRight)),
+            VK_HOME => Some(Move::Start),
+            VK_END => Some(Move::End),
+            _ => None,
+        };
+        if let Some(s) = step {
+            self.edit(|t| t.go(s, m.shift));
+            return true;
+        }
+        match k {
+            VK_BACK => self.edit(|t| t.delete(by(Move::Left, Move::WordLeft))),
+            VK_DELETE => self.edit(|t| t.delete(by(Move::Right, Move::WordRight))),
+            VK_RETURN => self.commit(),
+            VK_ESCAPE => {
+                if matches!(self.st.edit, Some((Field::Search, _))) {
+                    self.act(Act::ClearSearch);
+                } else {
+                    self.stop_typing();
+                }
+            }
+            // From the filter straight into what it found.
+            VK_DOWN if matches!(self.st.edit, Some((Field::Search, _))) => {
+                self.commit();
+            }
+            _ if m.ctrl && !m.alt => match k.0 as u8 as char {
+                'A' => self.edit(|t| t.select_all()),
+                'V' => {
+                    if let Some(Clip::Text(s)) = clipboard::read(0) {
+                        self.put(&s);
+                    }
+                }
+                c @ ('C' | 'X') => {
+                    let s = self.st.edit.as_ref().map(|e| e.1.selected()).unwrap_or_default();
+                    if !s.is_empty() {
+                        self.cmds.push(Cmd::Clip(Clip::Text(s)));
+                        if c == 'X' {
+                            self.edit(|t| t.insert(""));
+                        }
+                    }
+                }
+                _ => return false,
+            },
+            _ => return false,
+        }
+        true
+    }
+    fn put(&mut self, s: &str) {
+        let s = if self.naming.is_some() { ops::clean_name(s) } else { s.to_string() };
+        if !s.is_empty() {
+            self.edit(|t| t.insert(&s));
+        }
+    }
+    pub fn char(&mut self, u: u16) {
+        if (0xD800..0xDC00).contains(&u) {
+            self.high = u;
+            return;
+        }
+        let pair = [std::mem::take(&mut self.high), u];
+        let part = if (0xDC00..0xE000).contains(&u) { &pair[..] } else { &pair[1..] };
+        let Some(Ok(c)) = char::decode_utf16(part.iter().copied()).next() else { return };
+        if c.is_control() {
+            return;
+        }
+        if self.st.edit.is_some() {
+            return self.put(c.encode_utf8(&mut [0; 4]));
+        }
+        // Letters typed one after the other are the start of a name.
+        let (text, at) = &mut self.typed;
+        if at.elapsed() > Duration::from_millis(900) {
+            text.clear();
+        }
+        text.push(c);
+        *at = Instant::now();
+        let text = text.clone();
+        if self.tab_mut().typed(&text) {
+            self.chosen();
+            if let Some(f) = self.st.tab().focus {
+                let on = quick(self.st.motion.follow());
+                self.reveal(f, on);
+            }
+        }
+    }
+    pub fn activated(&mut self, on: bool) {
+        if !on {
+            self.close_menu();
+        } else {
+            self.forget_cut();
+        }
+        if self.st.edit.is_some() {
+            let _ = self.caret.visual.SetIsVisible(on);
+        }
+    }
+}
+
+fn isle_of(f: Field) -> Isle {
+    match f {
+        Field::Address => Isle::Address,
+        Field::Search => Isle::Search,
+        Field::Name => Isle::Name,
+    }
+}
+/// Glass over other glass.
+fn floats(i: Isle) -> bool {
+    matches!(i, Isle::Pill | Isle::Note | Isle::Name)
+}
+/// The bar that says how far one has scrolled, in the coordinates of the view.
+fn bar_rect(w: f32, h: f32, limit: f32, at: f32) -> Rect {
+    let room = h - 12.0;
+    let long = (room * h / (h + limit)).clamp(28.0, room.max(28.0));
+    rect(w - 9.0, 2.0 + (room - long) * at / limit.max(1.0), 4.0, long)
+}
