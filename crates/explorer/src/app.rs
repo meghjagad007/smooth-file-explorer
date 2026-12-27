@@ -3,6 +3,7 @@ use crate::disk::{self, Link, Msg, Pictures, Watch};
 use crate::drag::{how, How, Wish};
 use crate::model::*;
 use crate::ops::{self, Job, Outcome, Undo};
+use crate::system;
 use crate::view::*;
 use smooth_compose::glass::{fade, go};
 use smooth_compose::parts::{soft_edges, Caret, Frame};
@@ -273,7 +274,14 @@ impl App {
         caret.visual.SetIsVisible(false)?;
         root.Children()?.InsertAtTop(&caret.visual)?;
 
-        let place = Place::parse(&expand(&at.unwrap_or_else(|| kept.place.clone())));
+        let mut place = Place::parse(&expand(&at.unwrap_or_else(|| kept.place.clone())));
+        // A file is shown in its folder.
+        let file = place.folder().filter(|p| !p.starts_with(r"\\") && p.is_file()).map(PathBuf::from);
+        if let Some(p) = file.as_ref().and_then(|f| f.parent()) {
+            place = Place::Folder(p.into());
+        }
+        let mut tab = Tab::new(place);
+        tab.wanted.extend(file);
         let known = disk::known().into_iter().map(|(name, path)| Entry { name: name.into(), path, dir: true, ..Default::default() }).collect();
         let pics = RefCell::new(Pics::new(Pictures::new(&link)));
         let motion = Motion { style: Style::Springy, speed: Speed::Normal, reduced: false };
@@ -284,7 +292,7 @@ impl App {
             pill_words: false,
             win: util::id(win),
             st: State {
-                tabs: vec![Tab::new(place)],
+                tabs: vec![tab],
                 now: 0,
                 kept,
                 pal,
@@ -1351,6 +1359,7 @@ impl App {
                 }
                 v.extend([item(g::REFRESH, "Refresh", "F5", Act::Refresh), other]);
                 v.push(item(if k.hidden { g::CHECK } else { g::EYE }, "Show hidden files", "Ctrl H", Act::Hidden));
+                v.push(item(if system::is_default() { g::CHECK } else { ' ' }, "Open all folders here", "", Act::Default));
                 if self.st.tab().place.folder().is_some() {
                     v.extend([line(), item(g::REVEAL, "Open in Windows Explorer", "", Act::Reveal), item(g::INFO, "Properties", "Alt Enter", Act::Properties)]);
                 }
@@ -1543,6 +1552,15 @@ impl App {
                 if let Some(p) = self.paths().into_iter().next() {
                     self.cmds.push(Cmd::Properties(p));
                 }
+            }
+            Act::Default => {
+                let on = !system::is_default();
+                let text = match system::set_default(on) {
+                    Ok(()) if on => "Folders from other programs open here now".into(),
+                    Ok(()) => "Folders open in Windows Explorer again".into(),
+                    Err(e) => format!("That did not work. {}", e.message()),
+                };
+                self.say(text, false);
             }
             Act::Deselect => {
                 self.tab_mut().sel.clear();
