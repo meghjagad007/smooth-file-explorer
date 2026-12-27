@@ -45,7 +45,11 @@ pub struct GlassStyle {
 
 impl GlassStyle {
     pub fn new(gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, strength: f32) -> Result<GlassStyle> {
-        let (reach, corner) = ((34.0 * scale).round(), (22.0 * scale).round());
+        Self::reaching(gfx, backdrop, scale, strength, 34.0)
+    }
+    /// With a shadow that ends after `reach` units, for glass that lies close to the edge of its window.
+    pub fn reaching(gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, strength: f32, reach: f32) -> Result<GlassStyle> {
+        let (reach, corner) = ((reach * scale).round(), (22.0 * scale).round());
         let inset = reach + corner;
         let n = (inset * 2.0) as u32 + 2;
         let px = shadow_pixels(n, reach, corner, strength);
