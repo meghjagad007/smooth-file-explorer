@@ -148,6 +148,19 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
     }
 }
 
+/// `C:\\RUNNER~1` as it is really called. Windows tells of files by that name only.
+pub fn long(p: &Path) -> PathBuf {
+    if !p.to_string_lossy().contains('~') {
+        return p.into();
+    }
+    let mut b = vec![0u16; 32768];
+    let n = unsafe { windows::Win32::Storage::FileSystem::GetLongPathNameW(&HSTRING::from(p.as_os_str()), Some(&mut b)) } as usize;
+    if n == 0 || n > b.len() {
+        p.into()
+    } else {
+        String::from_utf16_lossy(&b[..n]).into()
+    }
+}
 fn low(p: &Path) -> String {
     p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
 }
@@ -353,18 +366,19 @@ fn put_back(back: Vec<PathBuf>, of: usize, trouble: Option<String>) -> Outcome {
 }
 
 fn run(desk: Desk, job: &Job) -> Outcome {
+    let all = |v: &[PathBuf]| v.iter().map(|p| long(p)).collect::<Vec<_>>();
     match job {
-        Job::Copy { from, to } => copy(desk, from, to, false),
+        Job::Copy { from, to } => copy(desk, &all(from), &long(to), false),
         Job::Move { from, to, clip } => {
-            let o = copy(desk, from, to, true);
+            let o = copy(desk, &all(from), &long(to), true);
             if *clip != 0 && from.iter().all(|p| !p.exists()) {
                 clipboard::clear(*clip);
             }
             o
         }
-        Job::Rename { path, name } => rename(desk, path, name),
-        Job::NewFolder { dir } => new_folder(desk, dir),
-        Job::Delete { paths } => delete(desk, paths),
+        Job::Rename { path, name } => rename(desk, &long(path), name),
+        Job::NewFolder { dir } => new_folder(desk, &long(dir)),
+        Job::Delete { paths } => delete(desk, &all(paths)),
         Job::Undo(u) => undo(desk, u),
     }
 }
@@ -402,7 +416,7 @@ mod tests {
     impl Room {
         fn new(name: &str) -> Room {
             unsafe { _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-            let p = std::env::temp_dir().join(format!("smooth-explorer-{name}-{}", std::process::id()));
+            let p = long(&std::env::temp_dir()).join(format!("smooth-explorer-{name}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&p);
             for d in ["a", "b"] {
                 fs::create_dir_all(p.join(d)).unwrap();
