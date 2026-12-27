@@ -46,7 +46,10 @@ The program is real; the files, drives and wallpapers are made up. The wallpaper
 
 ## Run it
 
-Needs [Rust](https://rustup.rs) and the Visual Studio C++ build tools.
+Download `isles.exe` from the [releases](https://github.com/meghjagad007/Isles/releases) and start it. It needs Windows 11.
+It is not signed, so Windows may warn the first time; `SHA256SUMS.txt` has its checksum. What is new: [CHANGELOG.md](docs/explorer/CHANGELOG.md).
+
+To build it yourself you need [Rust](https://rustup.rs) and the Visual Studio C++ build tools.
 
 ```
 cargo build -p isles --profile fast
@@ -55,6 +58,8 @@ target\fast\isles.exe [folder or note]
 
 To open folders here from everywhere, right-click the empty space in a folder and choose **Open all folders here**.
 The same again gives them back to Windows Explorer. From a terminal: `isles.exe --default` and `--no-default`.
+This also copies the program to `%LOCALAPPDATA%\Programs\Isles` and adds it to Start.
+To remove it, switch that off, then delete that folder and the Start entry. Pins and settings are in `%LOCALAPPDATA%\Smooth`.
 It is set for your user only. Open and save dialogs, programs that start `explorer.exe` with a folder or "Show in folder", the Recycle Bin and the Control Panel stay with Windows.
 
 ## Credit
