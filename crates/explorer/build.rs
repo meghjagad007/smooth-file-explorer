@@ -6,10 +6,10 @@ fn main() {
         .set_manifest_file("res/files.manifest")
         .set("ProductName", "Isles")
         .set("FileDescription", "Isles")
-        .set("CompanyName", "Smooth contributors")
+        .set("CompanyName", "Isles")
         .set("OriginalFilename", "isles.exe")
         .set("InternalName", "isles")
-        .set("LegalCopyright", "Smooth contributors, GPL-3.0");
+        .set("LegalCopyright", "Smooth contributors and meghjagad007, GPL-3.0");
     if let Err(e) = r.compile() {
         println!("cargo:warning=no icon: {e}");
     }
