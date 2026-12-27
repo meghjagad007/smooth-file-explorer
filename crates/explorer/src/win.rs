@@ -238,6 +238,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 then(h, |a| a.news());
                 return LRESULT(0);
             }
+            WM_QUERYENDSESSION => {
+                then(h, |a| _ = a.unsaved());
+                return LRESULT(1);
+            }
+            WM_CLOSE if with(|a| a.unsaved()) == Some(true) => {
+                then(h, |_| {});
+                return LRESULT(0);
+            }
             // What is being copied or moved goes on without the window.
             WM_CLOSE if with(|a| a.close()) == Some(false) => {
                 let _ = ShowWindow(h, SW_HIDE);

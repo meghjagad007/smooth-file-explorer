@@ -13,6 +13,8 @@ pub enum Place {
     Gallery,
     Computer,
     Folder(PathBuf),
+    /// A file that is read and written here.
+    Note(PathBuf),
 }
 
 impl Place {
@@ -37,12 +39,13 @@ impl Place {
             Place::Home => "Home".into(),
             Place::Gallery => "Gallery".into(),
             Place::Computer => "This PC".into(),
-            Place::Folder(p) => p.to_string_lossy().into_owned(),
+            Place::Folder(p) | Place::Note(p) => p.to_string_lossy().into_owned(),
         }
     }
     pub fn title(&self) -> String {
         match self {
             Place::Folder(p) => folder_name(p),
+            Place::Note(p) => p.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
             other => other.text(),
         }
     }
@@ -52,9 +55,15 @@ impl Place {
             _ => None,
         }
     }
+    pub fn note(&self) -> Option<&Path> {
+        match self {
+            Place::Note(p) => Some(p),
+            _ => None,
+        }
+    }
     pub fn parent(&self) -> Option<Place> {
         match self {
-            Place::Folder(p) => Some(p.parent().filter(|p| !p.as_os_str().is_empty()).map_or(Place::Computer, |p| Place::Folder(p.into()))),
+            Place::Folder(p) | Place::Note(p) => Some(p.parent().filter(|p| !p.as_os_str().is_empty()).map_or(Place::Computer, |p| Place::Folder(p.into()))),
             _ => None,
         }
     }
@@ -194,7 +203,7 @@ impl Tab {
     fn land(&mut self, place: Place) {
         // Coming out of a folder, that folder is what one was looking at.
         let from = std::mem::replace(&mut self.place, place);
-        self.wanted = from.folder().filter(|_| from.parent().as_ref() == Some(&self.place)).map(|p| p.to_path_buf()).into_iter().collect();
+        self.wanted = from.folder().or(from.note()).filter(|_| from.parent().as_ref() == Some(&self.place)).map(|p| p.to_path_buf()).into_iter().collect();
         self.all.clear();
         self.shown.clear();
         self.sel.clear();

@@ -44,6 +44,7 @@ pub struct Shared {
     /// The language of the texts. It decides which typeface stands in for signs that the chosen one does not have.
     locale: RefCell<HSTRING>,
     round: ID2D1StrokeStyle,
+    mono: std::cell::OnceCell<&'static str>,
     /// Figures of equal width, so clocks and percentages do not wobble.
     tabular: IDWriteTypography,
     widths: RefCell<Widths>,
@@ -69,6 +70,7 @@ impl Shared {
                 formats: Default::default(),
                 family: RefCell::new(("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into())),
                 locale: Default::default(),
+                mono: Default::default(),
                 round: factory.cast::<ID2D1Factory>()?.CreateStrokeStyle(&cap, None)?,
             })
         }
@@ -477,6 +479,122 @@ impl Drop for Painter<'_> {
     fn drop(&mut self) {
         while !self.clips.is_empty() {
             self.unclip();
+        }
+    }
+}
+
+/// How some letters of a `Rich` text look. The colour comes later, when it is painted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Run {
+    pub letters: usize,
+    pub size: f32,
+    pub weight: u16,
+    pub italic: bool,
+    pub mono: bool,
+    pub strike: bool,
+    pub under: bool,
+}
+/// A paragraph with letters of more than one kind, broken into lines.
+pub struct Rich {
+    layout: IDWriteTextLayout,
+    /// Where every letter is in UTF-16, and the end.
+    at: Vec<u32>,
+    runs: Vec<DWRITE_TEXT_RANGE>,
+    pub w: f32,
+    pub h: f32,
+}
+impl Shared {
+    fn mono(&self) -> &'static str {
+        self.mono.get_or_init(|| if self.has_family("Cascadia Mono") { "Cascadia Mono" } else { "Consolas" })
+    }
+    /// `line` is how high a line is.
+    pub fn rich(&self, text: &str, runs: &[Run], width: f32, line: f32) -> Result<Rich> {
+        let base = runs.first().map_or(14.0, |r| r.size);
+        let utf: Vec<u16> = text.encode_utf16().collect();
+        let mut at = vec![0u32];
+        at.extend(text.chars().scan(0, |n, c| {
+            *n += c.len_utf16() as u32;
+            Some(*n)
+        }));
+        let end = at.len() - 1;
+        unsafe {
+            let l = self.dwrite.CreateTextLayout(&utf, &self.format(base, 400, Align::Left, true, false)?, width.max(1.0), 1e6)?;
+            l.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line, line * 0.5 + base * 0.36)?;
+            let (mut i, mut ranges) = (0, vec![]);
+            for r in runs {
+                let to = (i + r.letters).min(end);
+                let range = DWRITE_TEXT_RANGE { startPosition: at[i], length: at[to] - at[i] };
+                l.SetFontSize(r.size, range)?;
+                l.SetFontWeight(DWRITE_FONT_WEIGHT(r.weight as i32), range)?;
+                if r.italic {
+                    l.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range)?;
+                }
+                if r.mono {
+                    l.SetFontFamilyName(&HSTRING::from(self.mono()), range)?;
+                }
+                l.SetStrikethrough(r.strike, range)?;
+                l.SetUnderline(r.under, range)?;
+                ranges.push(range);
+                i = to;
+            }
+            let mut m = DWRITE_TEXT_METRICS::default();
+            l.GetMetrics(&mut m)?;
+            Ok(Rich { layout: l, at, runs: ranges, w: m.widthIncludingTrailingWhitespace, h: m.height.max(line) })
+        }
+    }
+}
+impl Rich {
+    /// The place before a letter: left, top and height of its line.
+    pub fn caret(&self, i: usize) -> (f32, f32, f32) {
+        let (mut x, mut y, mut m) = (0.0, 0.0, DWRITE_HIT_TEST_METRICS::default());
+        let _ = unsafe { self.layout.HitTestTextPosition(self.at[i.min(self.at.len() - 1)], false, &mut x, &mut y, &mut m) };
+        (x, m.top, m.height)
+    }
+    /// The letter whose beginning is nearest.
+    pub fn hit(&self, x: f32, y: f32) -> usize {
+        let (mut trail, mut inside, mut m) = (BOOL(0), BOOL(0), DWRITE_HIT_TEST_METRICS::default());
+        if unsafe { self.layout.HitTestPoint(x, y, &mut trail, &mut inside, &mut m) }.is_err() {
+            return 0;
+        }
+        let n = m.textPosition + if trail.as_bool() { m.length } else { 0 };
+        self.at.iter().position(|a| *a >= n).unwrap_or(self.at.len() - 1)
+    }
+    /// How many letters are in every run.
+    pub fn lengths(&self) -> impl Iterator<Item = usize> + '_ {
+        let letter = |n: u32| self.at.partition_point(|a| *a < n);
+        self.runs.iter().map(move |r| letter(r.startPosition + r.length) - letter(r.startPosition))
+    }
+    /// The boxes around some letters, one or more for every line.
+    pub fn boxes(&self, from: usize, to: usize) -> Vec<Rect> {
+        let last = self.at.len() - 1;
+        let (a, b) = (self.at[from.min(last)], self.at[to.min(last)]);
+        let mut n = 0;
+        let mut m = vec![DWRITE_HIT_TEST_METRICS::default(); 8];
+        unsafe {
+            if self.layout.HitTestTextRange(a, b - a, 0.0, 0.0, Some(&mut m), &mut n).is_err() {
+                m = vec![DWRITE_HIT_TEST_METRICS::default(); n as usize];
+                if n == 0 || self.layout.HitTestTextRange(a, b - a, 0.0, 0.0, Some(&mut m), &mut n).is_err() {
+                    return vec![];
+                }
+            }
+        }
+        m.iter().take(n as usize).map(|m| rect(m.left, m.top, m.width, m.height)).collect()
+    }
+}
+impl Painter<'_> {
+    /// The colour of every run is asked for by its number.
+    pub fn rich(&self, t: &Rich, x: f32, y: f32, color: impl Fn(usize) -> Color) {
+        if t.at.len() < 2 || !self.sees(rect(x, y, t.w.max(1.0), t.h)) {
+            return;
+        }
+        let Some(b) = self.brush(Color::WHITE) else { return };
+        unsafe {
+            for (i, r) in t.runs.iter().enumerate() {
+                if let Some(c) = self.brush(color(i)) {
+                    let _ = t.layout.SetDrawingEffect(&c, *r);
+                }
+            }
+            self.dc.DrawTextLayout(v2(x, y), &t.layout, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         }
     }
 }

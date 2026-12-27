@@ -4,9 +4,13 @@
 mod app;
 mod disk;
 mod drag;
+mod md;
 mod model;
+mod note;
 mod ops;
+mod page;
 mod system;
+mod vault;
 mod view;
 mod win;
 

@@ -11,10 +11,10 @@ I liked [Smooth](https://github.com/fursonek/smooth) and wanted a file explorer 
 | 2 | **Browse**: icons and list, sort, filter, thumbnails, live updates | ✅ Done |
 | 3 | **File actions**: copy, move, rename, new folder, Recycle Bin, undo | ✅ Done |
 | 4 | **Drag and drop**: folders, tabs, sidebar, other programs | ✅ Done |
-| 5 | **Default explorer**: folders from Smooth's search, Win+E and other programs open here | 🔨 Next |
-| 6 | **Markdown editor**: live formatting, tasks, autosave | 🔨 Next |
-| 7 | **Linked notes**: `[[links]]`, backlinks, outline | 🔨 Next |
-| 8 | **Search**: whole folders, Ctrl+P to jump to any file | ⬜ Planned |
+| 5 | **Default explorer**: folders from Smooth's search, Win+E and other programs open here | ✅ Done |
+| 6 | **Markdown editor**: live formatting, tasks, pictures, autosave | ✅ Done |
+| 7 | **Linked notes**: `[[links]]`, backlinks, outline | ✅ Done |
+| 8 | **Search**: whole folders, Ctrl+P to jump to any file | 🔨 Next |
 | 9 | **Previews**: images, text, code, PDF, video in the details pane | ⬜ Planned |
 | 10 | **Tags and graph** of all notes | ⬜ Planned |
 | 11 | **The rest of Explorer**: ZIP, open with, network drives, Recycle Bin view | ⬜ Planned |
@@ -22,6 +22,8 @@ I liked [Smooth](https://github.com/fursonek/smooth) and wanted a file explorer 
 Every detail, including what is still missing in the finished parts: [FEATURES.md](docs/explorer/FEATURES.md).
 
 ![The window: islands for tabs, path, search, files and details](docs/explorer/islands.png)
+
+![A note: live formatting, tasks, links and what links back](docs/explorer/notes.png)
 
 ## The plan
 
@@ -36,8 +38,12 @@ Needs [Rust](https://rustup.rs) and the Visual Studio C++ build tools.
 
 ```
 cargo build -p smooth-explorer --profile fast
-target\fast\smooth-files.exe [folder]
+target\fast\smooth-files.exe [folder or note]
 ```
+
+To open folders here from everywhere, right-click the empty space in a folder and choose **Open all folders here**.
+The same again gives them back to Windows Explorer. From a terminal: `smooth-files.exe --default` and `--no-default`.
+It is set for your user only. Open and save dialogs, programs that start `explorer.exe` with a folder or "Show in folder", the Recycle Bin and the Control Panel stay with Windows.
 
 ## Credit
 
