@@ -128,6 +128,14 @@ impl Entry {
         self.path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
     }
     /// Something Windows can draw a picture of the inside of.
+    /// Looks like every other file with its ending. Others may have an icon or a small picture of their own.
+    pub fn plain(&self) -> bool {
+        const PLAIN: [&str; 40] = [
+            "txt", "log", "ini", "cfg", "conf", "toml", "json", "xml", "yml", "yaml", "csv", "dll", "sys", "dat", "bin", "db", "tmp", "bak", "lock", "js", "ts", "tsx", "jsx", "css", "rs", "py", "c",
+            "h", "cpp", "hpp", "cs", "java", "go", "sh", "bat", "cmd", "ps1", "nls", "mui", "zip",
+        ];
+        !self.dir && !self.gone && PLAIN.contains(&self.ext().as_str())
+    }
     pub fn pictured(&self) -> bool {
         const KNOWN: [&str; 19] = ["png", "jpg", "jpeg", "gif", "bmp", "webp", "avif", "heic", "tif", "tiff", "ico", "svg", "mp4", "mov", "mkv", "webm", "avi", "wmv", "m4v"];
         KNOWN.contains(&self.ext().as_str())
@@ -145,33 +153,32 @@ pub enum Sort {
 
 /// `a2` before `a10`, and capitals do not matter.
 pub fn natural(a: &str, b: &str) -> Ordering {
-    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
-    let number = |it: &mut std::iter::Peekable<std::str::Chars>| {
-        let mut s = String::new();
-        while let Some(c) = it.next_if(|c| c.is_ascii_digit()) {
-            s.push(c);
-        }
-        s.trim_start_matches('0').to_string()
-    };
+    // This runs hundreds of thousands of times for a large folder, so it takes nothing apart that it need not.
+    fn number(s: &str) -> (&str, &str) {
+        let n = s.bytes().take_while(u8::is_ascii_digit).count();
+        (s[..n].trim_start_matches('0'), &s[n..])
+    }
+    let (mut x, mut y) = (a, b);
     loop {
-        match (x.peek().copied(), y.peek().copied()) {
+        match (x.chars().next(), y.chars().next()) {
             (None, None) => return a.cmp(b),
             (None, _) => return Ordering::Less,
             (_, None) => return Ordering::Greater,
             (Some(p), Some(q)) if p.is_ascii_digit() && q.is_ascii_digit() => {
-                let (m, n) = (number(&mut x), number(&mut y));
-                match m.len().cmp(&n.len()).then_with(|| m.cmp(&n)) {
-                    Ordering::Equal => {}
+                let ((m, r), (n, t)) = (number(x), number(y));
+                match m.len().cmp(&n.len()).then_with(|| m.cmp(n)) {
+                    Ordering::Equal => (x, y) = (r, t),
                     o => return o,
                 }
             }
             (Some(p), Some(q)) => {
-                match p.to_lowercase().cmp(q.to_lowercase()) {
-                    Ordering::Equal => {}
-                    o => return o,
+                if p != q {
+                    let o = if p.is_ascii() && q.is_ascii() { p.to_ascii_lowercase().cmp(&q.to_ascii_lowercase()) } else { p.to_lowercase().cmp(q.to_lowercase()) };
+                    if o.is_ne() {
+                        return o;
+                    }
                 }
-                x.next();
-                y.next();
+                (x, y) = (&x[p.len_utf8()..], &y[q.len_utf8()..]);
             }
         }
     }

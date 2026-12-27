@@ -297,6 +297,8 @@ pub struct Kept {
     pub window: Option<[i32; 4]>,
     pub maximised: bool,
     pub accent: String,
+    /// The picture that colour is from, and when it was written.
+    pub wall: String,
 }
 impl Default for Kept {
     fn default() -> Self {
@@ -314,6 +316,7 @@ impl Default for Kept {
             window: None,
             maximised: false,
             accent: "#8b7cff".into(),
+            wall: String::new(),
         }
     }
 }
@@ -322,16 +325,18 @@ impl Default for Kept {
 pub struct Pics {
     have: HashMap<Key, Option<Rc<Bitmap>>>,
     asked: HashSet<Key>,
+    /// Bytes of those there are.
+    size: usize,
     /// What the painting since the last look had to do without.
     pub missed: Vec<Key>,
     work: Pictures,
 }
 impl Pics {
     pub fn new(work: Pictures) -> Pics {
-        Pics { have: HashMap::new(), asked: HashSet::new(), missed: vec![], work }
+        Pics { have: HashMap::new(), asked: HashSet::new(), size: 0, missed: vec![], work }
     }
     fn get(&mut self, e: &Entry, px: u32) -> Option<Rc<Bitmap>> {
-        let key = (format!("{}|{}", e.path.display(), e.modified), px);
+        let key = (if e.plain() { format!("*.{}", e.ext()) } else { format!("{}|{}", e.path.display(), e.modified) }, px);
         if let Some(b) = self.have.get(&key) {
             return b.clone();
         }
@@ -343,16 +348,19 @@ impl Pics {
     }
     pub fn put(&mut self, key: Key, b: Option<Rc<Bitmap>>) {
         self.asked.remove(&key);
+        self.size += b.as_ref().map_or(0, |b| b.bgra.len());
         self.have.insert(key, b);
     }
     /// Somewhere else now: what nobody waits for is not drawn, and old pictures go when there are many.
     pub fn moved_on(&mut self) {
-        const MANY: usize = 500;
+        const MANY: usize = 1000;
+        const MUCH: usize = 48 << 20;
         for k in self.work.forget() {
             self.asked.remove(&k);
         }
-        if self.have.len() > MANY {
+        if self.have.len() > MANY || self.size > MUCH {
             self.have.clear();
+            self.size = 0;
         }
     }
 }

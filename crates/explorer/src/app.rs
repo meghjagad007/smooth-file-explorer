@@ -145,6 +145,8 @@ struct Panel {
     high: f32,
     /// The heights its edges were made soft for.
     soft: Option<(f32, f32)>,
+    /// Pictures that were not there yet.
+    missed: HashSet<disk::Key>,
 }
 
 impl Panel {
@@ -169,7 +171,7 @@ impl Panel {
         root.Children()?.InsertAtTop(&scroller)?;
         root.Children()?.InsertAtTop(&bar.visual)?;
         parent.Children()?.InsertAtTop(&glass.root)?;
-        Ok(Panel { glass, root, scroller, layer, mark, hover, bar, spots: vec![], at: Rect::default(), scroll: Animated::new(0.0), high: 0.0, soft: None })
+        Ok(Panel { glass, root, scroller, layer, mark, hover, bar, spots: vec![], at: Rect::default(), scroll: Animated::new(0.0), high: 0.0, soft: None, missed: HashSet::new() })
     }
     fn spot_at(&self, x: f32, y: f32) -> Option<usize> {
         self.spots.iter().rposition(|s| s.r.contains(x, y))
@@ -260,6 +262,8 @@ pub struct App {
     held: Option<Held>,
     mouse: Option<(f32, f32)>,
     watch: Option<Watch>,
+    /// The first folder is being read already, and this watches it.
+    early: Option<Option<Watch>>,
     tickets: u64,
     /// The next listing is of a place just entered.
     fresh: bool,
@@ -368,8 +372,30 @@ impl App {
     }
 
     pub fn new(win: HWND, dpi: f32, kept: Kept, at: Option<String>) -> Result<App> {
-        let gfx = Gfx::new()?;
         let link = Link::new(win);
+        let prefs = smooth_core::config::Explorer::load(&config_file());
+        let mut place = opened(whole(Place::parse(&expand(&at.unwrap_or_else(|| match prefs.start {
+            Start::Last => kept.place.clone(),
+            Start::Home => Place::Home.text(),
+            Start::Computer => Place::Computer.text(),
+        })))));
+        // Another file is shown in its folder.
+        let file = place.folder().filter(|p| !p.starts_with(r"\\") && p.is_file()).map(PathBuf::from);
+        if let Some(p) = file.as_ref().and_then(|f| f.parent()) {
+            place = Place::Folder(p.into());
+        }
+        let mut tab = Tab::new(place);
+        tab.wanted.extend(file);
+        let shelf: Shelf = store::load(&shelf_file());
+        // Files are read while the window is made.
+        let early = tab.place.note().is_none().then(|| {
+            let place = tab.place.clone();
+            let watch = place.folder().and_then(|p| Watch::new(&link, 1, p));
+            let items = place.space().and_then(|n| shelf.space(n)).map(|s| s.items.clone()).unwrap_or_default();
+            disk::list(&link, 1, place, items);
+            watch
+        });
+        let gfx = Gfx::new()?;
         let c = &gfx.compositor;
         let target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(win, false)? };
         let root = c.CreateContainerVisual()?;
@@ -412,19 +438,6 @@ impl App {
         let insert = Frame::new(&gfx, FAR, 0.0, pal.accent)?;
         panels.iter().find(|p| p.0 == Isle::Side).unwrap().1.scroller.Children()?.InsertAtTop(&insert.visual)?;
 
-        let prefs = smooth_core::config::Explorer::load(&config_file());
-        let mut place = opened(whole(Place::parse(&expand(&at.unwrap_or_else(|| match prefs.start {
-            Start::Last => kept.place.clone(),
-            Start::Home => Place::Home.text(),
-            Start::Computer => Place::Computer.text(),
-        })))));
-        // Another file is shown in its folder.
-        let file = place.folder().filter(|p| !p.starts_with(r"\\") && p.is_file()).map(PathBuf::from);
-        if let Some(p) = file.as_ref().and_then(|f| f.parent()) {
-            place = Place::Folder(p.into());
-        }
-        let mut tab = Tab::new(place);
-        tab.wanted.extend(file);
         let known: Vec<Entry> = disk::known().into_iter().map(|(name, path)| Entry { name: name.into(), path, dir: true, ..Default::default() }).collect();
         let usual = known.iter().map(|k| Thing { path: k.path.clone(), dir: true }).collect();
         let pics = RefCell::new(Pics::new(Pictures::new(&link)));
@@ -456,7 +469,7 @@ impl App {
                     .collect(),
                 hover: None,
                 maximised: false,
-                shelf: store::load(&shelf_file()),
+                shelf,
                 usual,
                 lift: None,
                 slides: vec![],
@@ -490,6 +503,7 @@ impl App {
             held: None,
             mouse: None,
             watch: None,
+            early,
             tickets: 0,
             fresh: true,
             typed: (String::new(), Instant::now()),
@@ -622,7 +636,7 @@ impl App {
         self.all_dirty();
         self.relay = true;
         if accent.is_none() && (!again || !self.st.kept.accent.is_empty()) {
-            disk::accent(&self.link, util::cursor());
+            disk::accent(&self.link, util::cursor(), self.st.kept.wall.clone());
         }
     }
     pub fn scaled(&mut self, dpi: f32) {
@@ -664,9 +678,13 @@ impl App {
         if let Some(p) = place.note() {
             self.open_note(p.into(), ticket);
         } else {
-            self.watch = place.folder().and_then(|p| Watch::new(&self.link, ticket, p));
-            let items = place.space().and_then(|n| self.st.shelf.space(n)).map(|s| s.items.clone()).unwrap_or_default();
-            disk::list(&self.link, ticket, place, items);
+            if let Some(w) = self.early.take() {
+                self.watch = w;
+            } else {
+                self.watch = place.folder().and_then(|p| Watch::new(&self.link, ticket, p));
+                let items = place.space().and_then(|n| self.st.shelf.space(n)).map(|s| s.items.clone()).unwrap_or_default();
+                disk::list(&self.link, ticket, place, items);
+            }
         }
         self.st.clock = util::local_now();
         let title = format!("{} - Smooth File Explorer", self.st.tab().place.title());
@@ -796,17 +814,19 @@ impl App {
                     for t in self.files.tiles.values_mut().filter(|t| t.missed.contains(&key)) {
                         t.stale = true;
                     }
-                    self.dirty.extend([Isle::Side, Isle::Details, Isle::Tabs, Isle::Address]);
+                    self.dirty.extend(self.panels.iter().filter(|p| p.1.missed.contains(&key)).map(|p| p.0));
                 }
                 Msg::Drives(d) => {
                     self.st.drives = d;
                     self.dirty.insert(Isle::Side);
                 }
-                Msg::Accent(Some(c)) if c.hex() != self.st.kept.accent => {
-                    self.st.kept.accent = c.hex();
-                    self.look(true);
+                Msg::Accent(c, from) => {
+                    self.st.kept.wall = from;
+                    if let Some(c) = c.filter(|c| c.hex() != self.st.kept.accent) {
+                        self.st.kept.accent = c.hex();
+                        self.look(true);
+                    }
                 }
-                Msg::Accent(_) => {}
                 Msg::Done(o) => self.done(o),
                 Msg::Player(path, made) => self.player_came(path, made),
                 Msg::Peek(path, modified, seen) => {
@@ -1144,7 +1164,8 @@ impl App {
                 return self.paint(i);
             }
         }
-        self.st.pics.borrow_mut().missed.clear();
+        let missed = self.st.pics.borrow_mut().missed.drain(..).collect();
+        self.panel_mut(i).missed = missed;
         self.panel_mut(i).spots = spots;
         if i == Isle::Side {
             self.rows = rows;
@@ -1817,6 +1838,10 @@ impl App {
                 }
             }
         }
+    }
+    /// Give back what was kept to be fast.
+    pub fn calm(&self) {
+        self.gfx.trim();
     }
     pub fn idle(&self) -> bool {
         self.busy == 0

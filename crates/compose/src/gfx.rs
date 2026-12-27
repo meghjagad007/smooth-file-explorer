@@ -31,6 +31,22 @@ pub struct Gfx {
 /// movement after that belongs to the system compositor. A device on the graphics card paints no
 /// faster and costs some 80 MB of driver memory, a dozen threads, and on laptops an awake card.
 fn d3d_device() -> Result<ID3D11Device> {
+    if let Some(d) = READY.lock().unwrap().take().and_then(|t| t.join().ok()) {
+        return d.map(|d| d.0);
+    }
+    make_device()
+}
+
+/// A device may be used from any thread, one after the other.
+struct Handed(ID3D11Device);
+unsafe impl Send for Handed {}
+static READY: std::sync::Mutex<Option<std::thread::JoinHandle<Result<Handed>>>> = std::sync::Mutex::new(None);
+/// Begin with the device on another thread. It takes the longest of all at the start, and a program has other things
+/// to do before it paints.
+pub fn prepare() {
+    *READY.lock().unwrap() = std::thread::Builder::new().name("device".into()).spawn(|| make_device().map(Handed)).ok();
+}
+fn make_device() -> Result<ID3D11Device> {
     unsafe {
         let mut dev = None;
         let mut last = Error::empty();

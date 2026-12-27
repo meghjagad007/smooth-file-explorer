@@ -426,12 +426,25 @@ pub fn recent(max: usize) -> Vec<(String, String)> {
         .collect();
     v.sort_by_key(|x| std::cmp::Reverse(x.0));
     let mut out: Vec<(String, String)> = vec![];
-    for (_, p) in v.into_iter().take(max * 4) {
-        if let Some(t) = link_target(&p.to_string_lossy()) {
-            let path = Path::new(&t);
-            // Do not wake a sleeping network share just to list it.
-            if !t.starts_with("\\\\") && path.is_file() && !out.iter().any(|o| o.1 == t) {
-                out.push((path.file_name().unwrap_or_default().to_string_lossy().into_owned(), t));
+    v.truncate(max * 4);
+    // Each takes a few milliseconds, most of it waiting for the disk, so some are read at the same time.
+    for some in v.chunks(max.max(8)) {
+        let mut found = vec![None; some.len()];
+        std::thread::scope(|s| {
+            for (some, found) in some.chunks(some.len().div_ceil(6)).zip(found.chunks_mut(some.len().div_ceil(6))) {
+                s.spawn(move || unsafe {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    for ((_, p), f) in some.iter().zip(found) {
+                        // Do not wake a sleeping network share just to list it.
+                        *f = link_target(&p.to_string_lossy()).filter(|t| !t.starts_with("\\\\") && Path::new(t).is_file());
+                    }
+                    CoUninitialize();
+                });
+            }
+        });
+        for t in found.into_iter().flatten() {
+            if out.len() < max && !out.iter().any(|o| o.1 == t) {
+                out.push((Path::new(&t).file_name().unwrap_or_default().to_string_lossy().into_owned(), t));
             }
         }
         if out.len() == max {
@@ -442,8 +455,12 @@ pub fn recent(max: usize) -> Vec<(String, String)> {
 }
 fn link_target(lnk: &str) -> Option<String> {
     unsafe {
-        let i: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(lnk), None).ok()?;
-        Some(prop(&i, &PKEY_Link_TargetParsingPath)).filter(|t| !t.is_empty())
+        let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        l.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(lnk), STGM_READ).ok()?;
+        let mut b = [0u16; 1024];
+        // Where it says the file is. Nobody goes looking for one that was moved.
+        l.GetPath(&mut b, std::ptr::null_mut(), 0).ok()?;
+        Some(crate::util::text(&b)).filter(|t| !t.is_empty())
     }
 }
 

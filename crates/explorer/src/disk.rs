@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Storage::FileSystem::*;
@@ -29,7 +29,8 @@ pub enum Msg {
     Pool(u64, Vec<Entry>),
     Picture(Key, Option<Pixels>),
     Drives(Vec<Entry>),
-    Accent(Option<smooth_core::color::Color>),
+    /// And what it was taken from.
+    Accent(Option<smooth_core::color::Color>, String),
     Vault(crate::vault::Vault),
     /// The beginning of a file that is looked at from outside, and when that was written.
     Peek(PathBuf, i64, std::result::Result<crate::look::Seen, String>),
@@ -45,7 +46,16 @@ pub enum Msg {
 #[derive(Clone)]
 pub struct Link {
     win: isize,
-    box_: Arc<Mutex<Vec<Msg>>>,
+    box_: Arc<Mutex<Post>>,
+}
+
+#[derive(Default)]
+struct Post {
+    all: Vec<Msg>,
+    /// The window was told, and has not looked yet.
+    told: bool,
+    /// When pictures were last brought.
+    last: Option<Instant>,
 }
 
 impl Link {
@@ -53,19 +63,30 @@ impl Link {
         Link { win: id(win), box_: Default::default() }
     }
     pub fn send(&self, m: Msg) {
-        let first = {
+        self.put(m, false)
+    }
+    /// `more` are on their way. Every picture has things painted again, so they come some at a time.
+    fn put(&self, m: Msg, more: bool) {
+        const APART: Duration = Duration::from_millis(40);
+        let tell = {
             let mut b = self.box_.lock().unwrap();
-            b.push(m);
-            b.len() == 1
+            let wait = more && b.last.is_some_and(|t| t.elapsed() < APART);
+            if !wait && matches!(m, Msg::Picture(..)) {
+                b.last = Some(Instant::now());
+            }
+            b.all.push(m);
+            !wait && !std::mem::replace(&mut b.told, true)
         };
-        if first {
+        if tell {
             unsafe {
                 let _ = PostMessageW(Some(hwnd(self.win)), WAKE, WPARAM(0), LPARAM(0));
             }
         }
     }
     pub fn take(&self) -> Vec<Msg> {
-        std::mem::take(&mut self.box_.lock().unwrap())
+        let mut b = self.box_.lock().unwrap();
+        b.told = false;
+        std::mem::take(&mut b.all)
     }
 }
 
@@ -213,11 +234,19 @@ pub fn look_up_drives(link: &Link) {
 }
 
 /// The colour Smooth takes from the wallpaper.
-pub fn accent(link: &Link, at: (i32, i32)) {
+pub fn accent(link: &Link, at: (i32, i32), was: String) {
     let link = link.clone();
     thread("accent", move || {
-        let small = wallpaper::pixels(&wallpaper::current(at.0, at.1), 320, 180);
-        link.send(Msg::Accent(smooth_core::color::accent(&small.rgba())));
+        let wall = wallpaper::current(at.0, at.1);
+        // Reading a large picture takes longer than everything else at the start.
+        let from = match &wall {
+            wallpaper::Picture::File(f) => format!("{f}|{}", std::fs::metadata(f).map_or(0, |m| m.last_write_time())),
+            wallpaper::Picture::Colour(r, g, b) => format!("{r} {g} {b}"),
+        };
+        if from != was {
+            let small = wallpaper::pixels(&wall, 320, 180);
+            link.send(Msg::Accent(smooth_core::color::accent(&small.rgba()), from));
+        }
     });
 }
 
@@ -247,7 +276,8 @@ impl Pictures {
                     apps::preview(&path.to_string_lossy(), key.1 as i32)
                 };
                 let made = (0..3).find_map(draw);
-                link.send(Msg::Picture(key, made));
+                let more = !p.0 .0.lock().unwrap().is_empty();
+                link.put(Msg::Picture(key, made), more);
             });
         }
         p
