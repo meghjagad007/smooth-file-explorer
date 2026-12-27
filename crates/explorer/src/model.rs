@@ -111,6 +111,10 @@ pub struct Entry {
     pub hidden: bool,
     /// A workspace remembers it, but it is not there.
     pub gone: bool,
+    /// A search found it somewhere else, in this folder, and maybe in this line.
+    pub found: bool,
+    pub under: String,
+    pub said: String,
     /// Free and total bytes of a drive.
     pub space: Option<(u64, u64)>,
 }
@@ -172,6 +176,16 @@ pub fn natural(a: &str, b: &str) -> Ordering {
     }
 }
 
+fn order(a: &Entry, b: &Entry, sort: Sort, down: bool) -> Ordering {
+    let by = match sort {
+        Sort::Name => natural(&a.name, &b.name),
+        Sort::Date => a.modified.cmp(&b.modified),
+        Sort::Kind => a.kind.cmp(&b.kind),
+        Sort::Size => a.size.cmp(&b.size),
+    };
+    b.dir.cmp(&a.dir).then(if down { by.reverse() } else { by }).then_with(|| natural(&a.name, &b.name))
+}
+
 /// How a click changes what is selected.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Mods {
@@ -192,6 +206,10 @@ pub struct Tab {
     pub anchor: usize,
     pub focus: Option<usize>,
     pub query: String,
+    /// What was looked for in the place one came from.
+    pub asked: Option<(Place, String)>,
+    /// The number of a search that goes on.
+    pub hunt: Option<u64>,
     pub scroll: f32,
     pub loading: bool,
     pub error: Option<String>,
@@ -212,6 +230,8 @@ impl Tab {
             anchor: 0,
             focus: None,
             query: String::new(),
+            asked: None,
+            hunt: None,
             scroll: 0.0,
             loading: true,
             error: None,
@@ -223,6 +243,10 @@ impl Tab {
         // Coming out of a folder, that folder is what one was looking at.
         let from = std::mem::replace(&mut self.place, place);
         self.wanted = from.folder().or(from.note()).filter(|_| from.parent().as_ref() == Some(&self.place)).map(|p| p.to_path_buf()).into_iter().collect();
+        if !self.query.trim().is_empty() {
+            self.asked = Some((from, std::mem::take(&mut self.query)));
+        }
+        self.hunt = None;
         self.all.clear();
         self.shown.clear();
         self.sel.clear();
@@ -247,6 +271,10 @@ impl Tab {
         self.land(p);
         // Where one comes from is what one looks for, wherever it was listed.
         self.wanted.extend(from);
+        // And what it was found with is still there.
+        if let Some((_, q)) = self.asked.take_if(|a| a.0 == self.place) {
+            self.query = q;
+        }
         true
     }
     pub fn go_forward(&mut self) -> bool {
@@ -267,9 +295,22 @@ impl Tab {
         keep.append(&mut self.wanted);
         self.loading = false;
         match list {
-            Ok(v) => (self.all, self.error) = (v, None),
+            Ok(mut v) => {
+                v.extend(self.all.drain(..).filter(|e| e.found));
+                (self.all, self.error) = (v, None);
+            }
             Err(e) => (self.all, self.error) = (vec![], Some(e)),
         }
+        self.arrange_keeping(keep, sort, down, hidden);
+    }
+    /// A search has more. The first of it takes the place of what an earlier one found.
+    pub fn more(&mut self, v: Vec<Entry>, first: bool, sort: Sort, down: bool, hidden: bool) {
+        let mut keep: BTreeSet<PathBuf> = self.selected().iter().map(|e| e.path.clone()).collect();
+        keep.append(&mut self.wanted.clone());
+        if first {
+            self.all.retain(|e| !e.found);
+        }
+        self.all.extend(v);
         self.arrange_keeping(keep, sort, down, hidden);
     }
     pub fn arrange(&mut self, sort: Sort, down: bool, hidden: bool) {
@@ -278,22 +319,33 @@ impl Tab {
     }
     fn arrange_keeping(&mut self, keep: BTreeSet<PathBuf>, sort: Sort, down: bool, hidden: bool) {
         let all = &self.all;
-        self.shown = (0..all.len()).filter(|&i| hidden || !all[i].hidden).filter(|&i| self.query.trim().is_empty() || search::score(&self.query, &all[i].name).is_some()).collect();
-        if self.place.sorted() {
-            self.shown.sort_by(|&a, &b| {
-                let (a, b) = (&all[a], &all[b]);
-                let by = match sort {
-                    Sort::Name => natural(&a.name, &b.name),
-                    Sort::Date => a.modified.cmp(&b.modified),
-                    Sort::Kind => a.kind.cmp(&b.kind),
-                    Sort::Size => a.size.cmp(&b.size),
-                };
-                b.dir.cmp(&a.dir).then(if down { by.reverse() } else { by }).then_with(|| natural(&a.name, &b.name))
+        self.shown = (0..all.len()).filter(|&i| hidden || !all[i].hidden).filter(|&i| self.fits(&all[i])).collect();
+        let q = self.query.trim();
+        if !q.is_empty() {
+            // What is right here comes before what is somewhere below. The best of that comes first, unless another order is asked for.
+            let rank = |e: &Entry| -search::score(q, &e.name).unwrap_or(i32::MIN + 1);
+            let mut v: Vec<(bool, i32, usize)> = self.shown.iter().map(|&i| (all[i].found, if all[i].found { rank(&all[i]) } else { 0 }, i)).collect();
+            let sorted = self.place.sorted();
+            v.sort_by(|a, b| {
+                let by = if a.0 && sort == Sort::Name { a.1.cmp(&b.1) } else { Ordering::Equal };
+                let (x, y) = (&all[a.2], &all[b.2]);
+                a.0.cmp(&b.0).then(by).then_with(|| if sorted || a.0 { order(x, y, sort, down) } else { a.2.cmp(&b.2) })
             });
+            self.shown = v.into_iter().map(|x| x.2).collect();
+        } else if self.place.sorted() {
+            self.shown.sort_by(|&a, &b| order(&all[a], &all[b], sort, down));
         }
         self.sel = (0..self.shown.len()).filter(|&i| keep.contains(&all[self.shown[i]].path)).collect();
         self.focus = self.sel.first().copied();
         self.anchor = self.focus.unwrap_or(0);
+    }
+    /// Whether something is what is looked for.
+    fn fits(&self, e: &Entry) -> bool {
+        let q = self.query.trim();
+        if q.is_empty() {
+            return !e.found;
+        }
+        search::score(q, &e.name).is_some() || !e.said.is_empty() && e.said.to_lowercase().contains(&q.to_lowercase())
     }
     pub fn click(&mut self, i: usize, m: Mods) {
         if m.shift {
@@ -514,6 +566,25 @@ mod tests {
         assert_eq!(c, ["This PC", "E:", "Work", "Smooth"]);
         let c: Vec<String> = Place::parse(r"\\nas\share\Films").crumbs().iter().map(|p| p.title()).collect();
         assert_eq!(c, ["This PC", r"\\nas\share", "Films"]);
+    }
+    #[test]
+    fn what_a_search_finds_comes_after() {
+        let mut t = tab(&["z plan.txt", "b.txt"]);
+        t.query = "plan".into();
+        let far = |n: &str, said: &str| Entry { found: true, under: "sub".into(), said: said.into(), path: format!(r"C:\t\sub\{n}").into(), ..file(n, 1, 1) };
+        t.more(vec![far("my plan.md", ""), far("notes.md", "The plan is this"), far("plan.md", "")], true, Sort::Name, false, false);
+        assert_eq!(names(&t), ["z plan.txt", "plan.md", "my plan.md", "notes.md"]);
+        t.click(1, Mods::default());
+        t.more(vec![far("plan b.md", "")], false, Sort::Name, false, false);
+        assert_eq!(t.selected()[0].name, "plan.md");
+        // Into a folder and back, it is still looked for.
+        t.go(Place::parse(r"C:\t\sub"));
+        assert!(t.query.is_empty());
+        t.go_back();
+        assert_eq!(t.query, "plan");
+        t.query.clear();
+        t.arrange(Sort::Name, false, false);
+        assert!(t.shown.is_empty());
     }
     #[test]
     fn numbers_in_names_count() {

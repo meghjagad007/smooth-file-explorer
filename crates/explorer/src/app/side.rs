@@ -566,41 +566,52 @@ impl App {
 
     // ---- a note next to the files ----
 
-    /// Read the note that is selected, if there is one and somebody can see it.
+    /// Look into the file that is selected, if there is one and somebody can see it.
     pub(super) fn want_peek(&mut self) {
+        self.quiet();
         let t = self.st.tab();
         let sel = t.selected();
         let one = match sel[..] {
-            [e] if self.st.kept.details && !e.dir && !e.gone && is_note(&e.path) => Some((e.path.clone(), e.modified)),
+            [e] if self.st.kept.details => look::kind(e).filter(|k| !matches!(k, look::Kind::Film | look::Kind::Sound)).map(|k| (k, e.path.clone(), e.modified)),
             _ => None,
         };
-        let Some((path, modified)) = one else {
+        let Some((kind, path, modified)) = one else {
+            self.look_turn.next();
             self.st.peek = None;
             return;
         };
         let old = self.st.peek.take().filter(|k| k.path == path);
-        if old.as_ref().is_none_or(|k| k.modified != modified) {
-            disk::peek(&self.link, path.clone(), modified);
+        let stale = old.as_ref().is_none_or(|k| k.modified != modified);
+        if stale {
+            look::look(&self.link, &self.look_turn, kind, path.clone(), modified);
         }
         // An older version is better than nothing, for a moment.
-        let (page, cut) = old.map_or((None, false), |k| (k.page, k.cut));
-        self.st.peek = Some(Peek { path, modified, page, cut, y: PEEK });
+        let (body, cut) = old.map_or((None, false), |k| (k.body, k.cut));
+        self.st.peek = Some(Peek { path, modified, body, cut, stale, y: PEEK });
     }
     pub(super) fn lay_peek(&mut self) {
         let w = self.panel(Isle::Details).at.w;
         let sh = self.gfx.shared.clone();
-        if let Some(Peek { path, page: Some(Ok(p)), .. }) = &mut self.st.peek {
-            p.lay(&sh, w, path);
+        match &mut self.st.peek {
+            Some(Peek { path, body: Some(Ok(Body::Note(p))), .. }) => p.lay(&sh, w, path),
+            Some(Peek { body: Some(Ok(Body::Code(p))), .. }) => p.lay(&sh, w - 36.0),
+            _ => {}
         }
     }
     pub(super) fn on_peek(&self, x: f32, y: f32) -> Option<On> {
         let k = self.st.peek.as_ref()?;
-        let p = k.page.as_ref()?.as_ref().ok()?;
+        let Some(Ok(Body::Note(p))) = &k.body else { return None };
         let (x, y) = self.panel(Isle::Details).inside(x, y);
         (y >= k.y && y < k.y + p.high).then(|| p.on(x - p.x, y - k.y))
     }
     pub(super) fn press_peek(&mut self, x: f32, y: f32, twice: bool) {
-        let Some(on) = self.on_peek(x, y) else { return };
+        let Some(on) = self.on_peek(x, y) else {
+            // Everything else in there is only to be seen.
+            if twice && self.st.peek.is_some() {
+                self.act(Act::Open);
+            }
+            return;
+        };
         let Some(path) = self.st.peek.as_ref().map(|k| k.path.clone()) else { return };
         match on {
             On::Task(i) => {

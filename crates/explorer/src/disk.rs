@@ -23,12 +23,18 @@ pub type Key = (String, u32);
 
 pub enum Msg {
     Listed(u64, std::result::Result<Vec<Entry>, String>),
+    /// What a search has found so far, and whether that is all.
+    Found(u64, Vec<Entry>, bool),
+    /// Files to choose from.
+    Pool(u64, Vec<Entry>),
     Picture(Key, Option<Pixels>),
     Drives(Vec<Entry>),
     Accent(Option<smooth_core::color::Color>),
     Vault(crate::vault::Vault),
     /// The beginning of a file that is looked at from outside, and when that was written.
-    Peek(PathBuf, i64, std::result::Result<String, String>),
+    Peek(PathBuf, i64, std::result::Result<crate::look::Seen, String>),
+    /// Something that plays a file, or why there is none.
+    Player(PathBuf, std::result::Result<windows::Media::Playback::MediaPlayer, String>),
     /// Something in the folder with this ticket is different now.
     Changed(u64),
     /// Files were changed, or not.
@@ -75,7 +81,12 @@ pub fn known() -> Vec<(&'static str, PathBuf)> {
         .collect()
 }
 
-fn kind_of(ext: &str, dir: bool, cache: &mut HashMap<String, String>) -> String {
+/// What Windows calls files, by their ending.
+pub type Kinds = HashMap<String, String>;
+pub fn kinds() -> Kinds {
+    HashMap::new()
+}
+fn kind_of(ext: &str, dir: bool, cache: &mut Kinds) -> String {
     if dir {
         return "File folder".into();
     }
@@ -91,7 +102,7 @@ fn kind_of(ext: &str, dir: bool, cache: &mut HashMap<String, String>) -> String 
     k
 }
 
-fn entry(name: String, path: PathBuf, m: &std::fs::Metadata, kinds: &mut HashMap<String, String>) -> Entry {
+pub fn entry(name: String, path: PathBuf, m: &std::fs::Metadata, kinds: &mut HashMap<String, String>) -> Entry {
     const HIDDEN: u32 = 2;
     // A link to a folder is a folder.
     let dir = m.is_dir() || (m.file_type().is_symlink() && path.is_dir());
@@ -112,7 +123,7 @@ fn folder(p: &Path) -> std::result::Result<Vec<Entry>, String> {
     Ok(list.flatten().filter_map(|f| Some(entry(f.file_name().to_string_lossy().into_owned(), f.path(), &f.metadata().ok()?, &mut kinds))).collect())
 }
 
-fn one(name: Option<&str>, p: PathBuf, kinds: &mut HashMap<String, String>) -> Option<Entry> {
+pub fn one(name: Option<&str>, p: PathBuf, kinds: &mut HashMap<String, String>) -> Option<Entry> {
     let m = std::fs::metadata(&p).ok()?;
     let name = name.map_or_else(|| crate::model::folder_name(&p), str::to_string);
     Some(Entry { hidden: false, ..entry(name, p, &m, kinds) })
@@ -194,15 +205,6 @@ pub fn list(link: &Link, ticket: u64, place: Place, items: Vec<Item>) {
 pub fn vault(link: &Link, root: PathBuf) {
     let link = link.clone();
     thread("vault", move || link.send(Msg::Vault(crate::vault::Vault::read(root))));
-}
-
-/// Read the beginning of a note.
-pub fn peek(link: &Link, path: PathBuf, modified: i64) {
-    let link = link.clone();
-    thread("peek", move || {
-        let text = crate::note::Note::read(&path).map(|n| n.text());
-        link.send(Msg::Peek(path, modified, text))
-    });
 }
 
 pub fn look_up_drives(link: &Link) {

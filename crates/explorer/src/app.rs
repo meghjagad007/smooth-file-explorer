@@ -1,8 +1,13 @@
 //! The program behind the window: what happens, and what has to be drawn because of it.
+mod film;
+mod jump;
 mod side;
 
+use crate::code::Code;
 use crate::disk::{self, Link, Msg, Pictures, Watch};
 use crate::drag::{how, How, Wish};
+use crate::hunt::Turn;
+use crate::look::{self, Seen};
 use crate::md::Link as To;
 use crate::model::*;
 use crate::note::{is_note, stamp, Note, Pos};
@@ -300,6 +305,16 @@ pub struct App {
     /// The window was asked to go although something is not saved.
     warned: bool,
     active: bool,
+    /// Searches below a folder: the last one, when the next starts, and whether nothing of it came yet.
+    turn: Turn,
+    hunt_at: Option<Instant>,
+    hunt_first: bool,
+    /// The same for going to a file.
+    jump_turn: Turn,
+    ask_at: Option<Instant>,
+    /// And for looking into one.
+    look_turn: Turn,
+    player: Option<film::Player>,
 }
 
 fn kept_file() -> PathBuf {
@@ -358,7 +373,7 @@ impl App {
         let plain = |s: f32| GlassStyle::new(&gfx, Backdrop::Solid, dpi, s);
         let (style, lifted) = (plain(1.0)?, plain(1.0)?);
         let mut panels = vec![];
-        for i in [Isle::Tabs, Isle::Address, Isle::Search, Isle::Buttons, Isle::Side, Isle::Details, Isle::Files, Isle::Pill, Isle::Note, Isle::Name, Isle::Tip] {
+        for i in [Isle::Tabs, Isle::Address, Isle::Search, Isle::Buttons, Isle::Side, Isle::Details, Isle::Files, Isle::Pill, Isle::Note, Isle::Name, Isle::Jump, Isle::Tip] {
             panels.push((i, Panel::new(&gfx, &root, &style, &pal, floats(i))?));
         }
         let host = &panels.iter().find(|p| p.0 == Isle::Files).unwrap().1;
@@ -436,6 +451,8 @@ impl App {
                 slides: vec![],
                 peek: None,
                 tip: None,
+                jump: None,
+                film: None,
                 pages: HashMap::new(),
                 vault: Default::default(),
                 pics,
@@ -490,6 +507,13 @@ impl App {
             moving: None,
             warned: false,
             active: true,
+            turn: Turn::default(),
+            hunt_at: None,
+            hunt_first: false,
+            jump_turn: Turn::default(),
+            ask_at: None,
+            look_turn: Turn::default(),
+            player: None,
         };
         a.look(false);
         a.load();
@@ -640,6 +664,7 @@ impl App {
         let at = self.st.tab().scroll;
         self.scroll_to(at, None);
         self.want_peek();
+        self.hunt_soon();
         self.relay = true;
         self.all_dirty();
     }
@@ -737,6 +762,8 @@ impl App {
                         }
                     }
                 }
+                Msg::Found(no, v, last) => self.found(no, v, last),
+                Msg::Pool(no, v) => self.pool(no, v),
                 Msg::Picture(key, made) => {
                     let b = made.map(|p| Bitmap::new(p.w, p.h, p.bgra));
                     self.st.pics.borrow_mut().put(key.clone(), b);
@@ -756,23 +783,40 @@ impl App {
                 }
                 Msg::Accent(_) => {}
                 Msg::Done(o) => self.done(o),
-                Msg::Peek(path, modified, text) => {
+                Msg::Player(path, made) => self.player_came(path, made),
+                Msg::Peek(path, modified, seen) => {
                     let Some(k) = self.st.peek.as_mut().filter(|k| k.path == path && k.modified == modified) else { continue };
                     // More than a glance is what opening it is for.
                     const LINES: usize = 140;
-                    let first = k.page.is_none();
-                    k.page = Some(text.map(|t| {
-                        let mut n = Note::new(&t);
-                        k.cut = n.lines.len() > LINES;
-                        n.lines.truncate(LINES);
-                        Page::beside(n)
-                    }));
+                    let first = k.body.is_none();
+                    let note = is_note(&path);
+                    match seen {
+                        Ok(Seen::Text(t, _)) if note => {
+                            let mut n = Note::new(&t);
+                            k.cut = n.lines.len() > LINES;
+                            n.lines.truncate(LINES);
+                            k.body = Some(Ok(Body::Note(Page::beside(n))));
+                        }
+                        Ok(Seen::Text(t, more)) => {
+                            let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+                            k.body = Some(Ok(Body::Code(Code::new(t, ext, more))));
+                        }
+                        Ok(Seen::Sheet(p, of)) => {
+                            let b = Bitmap::new(p.w, p.h, p.bgra);
+                            match &mut k.body {
+                                Some(Ok(Body::Sheets(v, _))) if !k.stale => v.push(b),
+                                body => *body = Some(Ok(Body::Sheets(vec![b], of))),
+                            }
+                        }
+                        Err(e) => k.body = Some(Err(e)),
+                    }
+                    k.stale = false;
                     self.dirty.insert(Isle::Details);
                     if first {
                         self.fade_details();
                     }
                     let root = vault::root(&path);
-                    if self.st.vault.root != root {
+                    if note && self.st.vault.root != root {
                         disk::vault(&self.link, root);
                     }
                 }
@@ -933,6 +977,9 @@ impl App {
         self.scroll_to(self.files.scroll.target(), None);
         self.lay_pill(true);
         self.lay_name();
+        if self.st.jump.is_some() {
+            self.lay_jump();
+        }
         self.placed = true;
     }
     /// The box for a new name lies where the old one is.
@@ -1056,6 +1103,7 @@ impl App {
                 Isle::Pill => b.pill(words),
                 Isle::Note => b.note(),
                 Isle::Name => b.name(),
+                Isle::Jump => b.jump(),
                 Isle::Menu => b.menu(items),
             }
             (spots, caret, text_x) = (b.spots, b.caret, b.text_x);
@@ -1072,6 +1120,9 @@ impl App {
         if i == Isle::Side {
             self.rows = rows;
         }
+        if i == Isle::Details {
+            self.place_film();
+        }
         if long {
             self.fit(i)?;
         }
@@ -1086,7 +1137,10 @@ impl App {
                 None => p.mark.hide(time)?,
             }
         }
-        if matches!((i, &self.st.edit), (Isle::Address, Some((Field::Address, _))) | (Isle::Search, Some((Field::Search, _))) | (Isle::Name, Some((Field::Name, _)))) {
+        if matches!(
+            (i, &self.st.edit),
+            (Isle::Address, Some((Field::Address, _))) | (Isle::Search, Some((Field::Search, _))) | (Isle::Name, Some((Field::Name, _))) | (Isle::Jump, Some((Field::Jump, _)))
+        ) {
             self.text_x = text_x;
             if let Some(c) = caret {
                 self.caret.visual.SetIsVisible(true)?;
@@ -1164,6 +1218,13 @@ impl App {
         if self.save.is_some_and(|t| now >= t) {
             self.save_all();
         }
+        if self.hunt_at.is_some_and(|t| now >= t) {
+            self.hunt();
+        }
+        if self.ask_at.is_some_and(|t| now >= t) {
+            self.ask();
+        }
+        self.follow_film();
         if self.st.note.is_some() && now >= self.note_end {
             self.st.note = None;
             self.lay_note();
@@ -1423,7 +1484,7 @@ impl App {
         }
         let Some((i, spot)) = hit else { return };
         let field = spot.and_then(|n| if let Act::Edit(f) = self.panel(i).spots[n].act { Some(f) } else { None });
-        if field.is_none() {
+        if field.is_none() && i != Isle::Jump {
             self.leave_typing();
         }
         self.cmds.push(Cmd::Capture(true));
@@ -1754,7 +1815,7 @@ impl App {
                 if sel.iter().all(|e| e.dir) {
                     v.push(item(g::TAB, "Open in new tab", "Ctrl Enter", Act::OpenInTab));
                 }
-                if self.st.tab().place.space().is_some() {
+                if self.st.tab().place.space().is_some() || sel[0].found {
                     v.push(item(g::REVEAL, "Show in its folder", "", Act::Show(sel[0].path.clone())));
                 }
                 v.push(line());
@@ -1890,8 +1951,13 @@ impl App {
                     self.go(p);
                 }
             }
+            Act::Play => self.play(),
+            Act::Seek => self.seek_film(),
+            Act::Jump => self.open_jump(),
+            Act::JumpTo(i) => self.jump_to(i, false),
             Act::Refresh => {
                 self.load();
+                self.hunt_soon();
                 disk::look_up_drives(&self.link);
             }
             Act::Go(p) => self.go(p),
@@ -1901,6 +1967,7 @@ impl App {
                 self.tab_mut().query.clear();
                 self.dirty.insert(Isle::Search);
                 self.arrange();
+                self.hunt_soon();
             }
             Act::Minimise => self.cmds.push(Cmd::Minimise),
             Act::Maximise => self.cmds.push(Cmd::Maximise),
@@ -2054,6 +2121,10 @@ impl App {
     // ---- changing files ----
 
     fn start(&mut self, job: Job) {
+        // What plays cannot be renamed, moved or deleted.
+        if !matches!(job, Job::Copy { .. }) {
+            self.hush();
+        }
         self.busy += 1;
         ops::start(&self.link, self.win, job);
     }
@@ -2115,6 +2186,9 @@ impl App {
             self.show = true;
         }
         self.load();
+        if !self.st.tab().query.is_empty() {
+            self.hunt_soon();
+        }
         disk::look_up_drives(&self.link);
     }
     /// The window is to go. Work that is under way is finished first.
@@ -2156,7 +2230,7 @@ impl App {
         let mut t = TextBox::new(&match f {
             Field::Address => self.st.tab().place.text(),
             Field::Search => self.st.tab().query.clone(),
-            Field::Name => return,
+            Field::Name | Field::Jump => return,
         });
         t.select_all();
         self.st.edit = Some((f, t));
@@ -2168,6 +2242,7 @@ impl App {
             let _ = self.caret.visual.SetIsVisible(false);
             self.place_caret();
             self.dirty.insert(isle_of(f));
+            self.shut_jump();
             if self.naming.take().is_some() | self.naming_space.take().is_some() {
                 self.lay_name();
             }
@@ -2190,9 +2265,16 @@ impl App {
             return;
         }
         if f == Field::Search && self.st.tab().query != text {
-            self.tab_mut().query = text;
+            self.tab_mut().query = text.clone();
             self.arrange();
             self.scroll_to(0.0, None);
+            self.hunt_soon();
+        }
+        if f == Field::Jump && self.st.jump.as_ref().is_some_and(|j| j.query != text) {
+            if let Some(j) = &mut self.st.jump {
+                j.query = text;
+            }
+            self.seek(true);
         }
         if f == Field::Name {
             self.lay_name();
@@ -2285,6 +2367,7 @@ impl App {
                     'B' if !self.st.writing() => Some(Act::Side),
                     'W' => Some(Act::CloseTab(self.st.now)),
                     'L' => Some(Act::Edit(Field::Address)),
+                    'P' => Some(Act::Jump),
                     'H' => Some(Act::Hidden),
                     'N' if !m.shift => Some(Act::NewNote),
                     'E' if self.st.page().is_some() => Some(Act::Read(self.st.writing())),
@@ -2382,6 +2465,11 @@ impl App {
         match k {
             VK_BACK => self.edit(|t| t.delete(by(Move::Left, Move::WordLeft))),
             VK_DELETE => self.edit(|t| t.delete(by(Move::Right, Move::WordRight))),
+            VK_UP | VK_DOWN if self.st.jump.is_some() => self.step_jump(if k == VK_DOWN { 1 } else { -1 }),
+            VK_RETURN if self.st.jump.is_some() => {
+                let at = self.st.jump.as_ref().map_or(0, |j| j.at);
+                self.jump_to(at, m.ctrl);
+            }
             VK_RETURN => self.commit(),
             VK_ESCAPE => {
                 if matches!(self.st.edit, Some((Field::Search, _))) {
@@ -2921,11 +3009,12 @@ fn isle_of(f: Field) -> Isle {
         Field::Address => Isle::Address,
         Field::Search => Isle::Search,
         Field::Name => Isle::Name,
+        Field::Jump => Isle::Jump,
     }
 }
 /// Glass over other glass.
 fn floats(i: Isle) -> bool {
-    matches!(i, Isle::Pill | Isle::Note | Isle::Name | Isle::Tip)
+    matches!(i, Isle::Pill | Isle::Note | Isle::Name | Isle::Jump | Isle::Tip)
 }
 /// The bar that says how far one has scrolled, in the coordinates of the view.
 fn bar_rect(w: f32, h: f32, limit: f32, at: f32) -> Rect {

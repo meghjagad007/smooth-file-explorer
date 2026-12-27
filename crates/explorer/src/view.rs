@@ -1,5 +1,7 @@
 //! What the islands look like. Every function paints one and says, in the same pass, what can be clicked.
+use crate::code::{Code, Shade};
 use crate::disk::{Key, Pictures};
+use crate::look;
 use crate::md::{self, Kind, Link};
 use crate::model::*;
 use crate::note::pos;
@@ -67,6 +69,9 @@ pub mod g {
     pub const UNPIN: char = '\u{E77A}';
     pub const SPACE: char = '\u{E81E}';
     pub const LESS: char = '\u{E738}';
+    pub const PLAY: char = '\u{F5B0}';
+    pub const PAUSE: char = '\u{F8AE}';
+    pub const ENTER: char = '\u{E751}';
     pub const SIDE: char = '\u{E8A0}';
 }
 
@@ -84,6 +89,8 @@ pub enum Isle {
     Note,
     /// Over the name of a file, while it gets another.
     Name,
+    /// Going to a file by a few letters.
+    Jump,
     /// What a button does, after some time over it.
     Tip,
     Menu,
@@ -94,6 +101,7 @@ pub enum Field {
     Address,
     Search,
     Name,
+    Jump,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -108,6 +116,12 @@ pub enum Act {
     Go(Place),
     Edit(Field),
     ClearSearch,
+    Jump,
+    /// To one of those that are offered.
+    JumpTo(usize),
+    /// Play a film or music, or stop for a while.
+    Play,
+    Seek,
     Minimise,
     Maximise,
     Quit,
@@ -207,14 +221,54 @@ impl Slide {
         self.by * (1.0 - t).powi(3)
     }
 }
-/// A note that is read without being opened.
+/// Files to choose from by typing a few letters.
+pub struct Jump {
+    /// The question the files are an answer to.
+    pub no: u64,
+    pub query: String,
+    pub pool: Vec<Entry>,
+    pub seen: HashSet<PathBuf>,
+    /// The ones offered, and which of them is chosen.
+    pub hits: Vec<usize>,
+    pub at: usize,
+    /// Something came already.
+    pub ready: bool,
+    /// The folder one is in, and how many at the beginning were used or kept.
+    pub here: Option<PathBuf>,
+    pub used: usize,
+}
+pub const JUMP_ROWS: usize = 8;
+const JUMP_ROW: f32 = 46.0;
+const JUMP_FIELD: f32 = 60.0;
+impl Jump {
+    pub fn high(&self) -> f32 {
+        JUMP_FIELD + self.hits.len().max(1) as f32 * JUMP_ROW + 8.0
+    }
+}
+/// Something that plays, and how far it is, in seconds.
+pub struct Film {
+    pub path: PathBuf,
+    pub on: bool,
+    pub at: f32,
+    pub long: f32,
+}
+/// What is inside of a file.
+pub enum Body {
+    Note(Page),
+    Code(Code),
+    /// Its first pages, and how many there are.
+    Sheets(Vec<Rc<Bitmap>>, u32),
+}
+/// A file that is read without being opened.
 pub struct Peek {
     pub path: PathBuf,
     pub modified: i64,
     /// `None` until it is read.
-    pub page: Option<Result<Page, String>>,
+    pub body: Option<Result<Body, String>>,
     /// Only its beginning is shown.
     pub cut: bool,
+    /// The file has changed since.
+    pub stale: bool,
     /// Where it begins in its island.
     pub y: f32,
 }
@@ -325,6 +379,8 @@ pub struct State {
     pub slides: Vec<Slide>,
     pub peek: Option<Peek>,
     pub tip: Option<String>,
+    pub jump: Option<Jump>,
+    pub film: Option<Film>,
     pub pics: RefCell<Pics>,
     /// The notes that tabs show.
     pub pages: HashMap<PathBuf, Page>,
@@ -360,6 +416,10 @@ impl State {
     }
     pub fn sides(&self) -> Sides {
         Sides { side: self.kept.side.then_some(self.kept.side_width), details: self.kept.details.then_some(self.kept.details_width) }
+    }
+    /// Whether a search goes further than what is listed.
+    pub fn hunted(&self) -> bool {
+        !matches!(self.tab().place, Place::Gallery | Place::Note(_))
     }
     pub fn writing(&self) -> bool {
         self.page().is_some_and(|p| !p.read)
@@ -599,7 +659,11 @@ impl Board<'_, '_> {
             self.p.icon(g::CLOSE, x, 10.0, c.dim);
             self.spot(rect(x.x, x.cy() - 13.0, 26.0, 26.0), 13.0, Act::ClearSearch);
         }
-        let hint = format!("{} {}", if t.place.note().is_some() { "Find in" } else { "Filter" }, t.place.title());
+        let hint = match &t.place {
+            Place::Note(_) => format!("Find in {}", t.place.title()),
+            Place::Home | Place::Computer => "Search everywhere".into(),
+            _ => format!("Search {}", t.place.title()),
+        };
         match &self.st.edit {
             Some((Field::Search, b)) => self.typing(b, r, 14.0, &hint),
             _ if t.query.is_empty() => {
@@ -636,6 +700,10 @@ impl Board<'_, '_> {
             self.p.icon(glyph, rect(r.x + 10.0, r.y, 20.0, r.h), 16.0, c.text);
             self.row(r, &p.title(), Act::Go(p));
         }
+        let r = a.cut_top(ROW);
+        self.p.icon(g::SEARCH, rect(r.x + 10.0, r.y, 20.0, r.h), 15.0, c.text);
+        self.right("Ctrl P", rect(r.x, r.y, r.w - 12.0, r.h), 11.5, c.faint);
+        self.row(r, "Go to a file", Act::Jump);
 
         let r = self.label(&mut a, "Pinned");
         self.rows.push((r, Row::Pins));
@@ -795,7 +863,12 @@ impl Board<'_, '_> {
         a.cut_left(12.0);
         if !t.loading {
             let n = t.shown.len();
-            self.text(&count(n, "item", "items"), rect(a.x, a.y + 2.0, a.w, a.h), 12.5, 400, c.faint);
+            let say = match (t.query.trim().is_empty(), t.hunt.is_some()) {
+                (true, _) => count(n, "item", "items"),
+                (_, true) => format!("{n} found, still looking"),
+                _ => format!("{n} found"),
+            };
+            self.text(&say, rect(a.x, a.y + 2.0, a.w, a.h), 12.5, 400, c.faint);
         }
         if !st.kept.grid {
             let sorted = t.place.sorted();
@@ -852,7 +925,21 @@ impl Board<'_, '_> {
         self.picture(e, rect(r.cx() - wide / 2.0, r.y + 9.0, wide, icon), pale, 8.0);
         let text = rect(r.x + 6.0, r.y + icon + 13.0, r.w - 12.0, 17.0);
         let col = c.text.alpha(c.text.a * pale);
-        let (first, rest) = two_lines(&e.name, |s| self.p.measure(s, 12.5, 400) <= text.w);
+        if e.found {
+            // Where it is matters as much as the rest of its name.
+            self.center(&e.name, text, 12.5, 400, col);
+            let more = if e.said.is_empty() {
+                if e.under.is_empty() {
+                    "in this folder"
+                } else {
+                    &e.under
+                }
+            } else {
+                &e.said
+            };
+            self.center(more, text.offset(0.0, 16.0), 11.5, 400, c.faint);
+        }
+        let (first, rest) = if e.found { Default::default() } else { two_lines(&e.name, |s| self.p.measure(s, 12.5, 400) <= text.w) };
         self.center(&first, text, 12.5, 400, col);
         self.center(&rest, text.offset(0.0, 16.0), 12.5, 400, col);
         if on {
@@ -866,7 +953,15 @@ impl Board<'_, '_> {
         self.chosen(r.inset(0.0, 1.0), 10.0, on, focus);
         let cols = Columns::new(r);
         self.picture(e, rect(r.x + 10.0, r.cy() - 10.0, 20.0, 20.0), pale, 3.0);
-        self.text(&e.name, rect(cols.name.x, r.y, cols.name.w - 10.0, r.h), 13.0, 400, c.text.alpha(c.text.a * pale));
+        let room = rect(cols.name.x, r.y, cols.name.w - 10.0, r.h);
+        self.text(&e.name, room, 13.0, 400, c.text.alpha(c.text.a * pale));
+        if e.found {
+            let w = self.p.measure(&e.name, 13.0, 400) + 14.0;
+            if room.w > w + 40.0 {
+                let more = if e.said.is_empty() { e.under.clone() } else { format!("{}  {}", e.under, e.said) };
+                self.text(more.trim(), rect(room.x + w, r.y, room.w - w, r.h), 12.0, 400, c.faint);
+            }
+        }
         if let Some(d) = cols.date {
             self.text(&when(e.modified, self.st.clock, self.st.h24), rect(d.x, r.y, d.w - 8.0, r.h), 12.5, 400, c.dim);
         }
@@ -890,6 +985,7 @@ impl Board<'_, '_> {
         let (glyph, say) = match &t.error {
             _ if t.loading => return,
             Some(e) => (g::INFO, e.clone()),
+            None if !t.query.is_empty() && t.hunt.is_some() => (g::SEARCH, "Looking in all the folders below".into()),
             None if !t.query.is_empty() => (g::SEARCH, format!("Nothing here matches \"{}\".", t.query)),
             None if t.place.space().is_some() => {
                 more = "They stay where they are. A workspace only keeps them at hand.";
@@ -920,8 +1016,14 @@ impl Board<'_, '_> {
         self.text("Details", head, 16.0, 600, c.text);
         let chosen = t.selected();
         let here = Entry { name: t.place.title(), path: t.place.folder().map(PathBuf::from).unwrap_or_default(), dir: true, kind: "File folder".into(), ..Default::default() };
-        let show = a.cut_top((a.h * 0.42).min(210.0));
-        a.cut_top(14.0);
+        let show = show_room(self.p.size.0, self.p.size.1);
+        a.cut_top(show.h + 14.0);
+        if let [e] = chosen[..] {
+            if matches!(look::kind(e), Some(look::Kind::Film | look::Kind::Sound)) {
+                let r = a.cut_top(44.0);
+                self.player(r, st.film.as_ref().filter(|f| f.path == e.path));
+            }
+        }
         let (title, sub, facts): (String, String, Vec<(&str, String)>) = match chosen[..] {
             [] => {
                 match t.place {
@@ -1015,7 +1117,28 @@ impl Board<'_, '_> {
         }
         0.0
     }
-    /// A note to be read next to the files.
+    /// What starts and stops a film, and how far it is.
+    fn player(&mut self, mut a: Rect, f: Option<&Film>) {
+        let c = self.st.pal;
+        let b = a.cut_left(34.0).center(34.0, 34.0);
+        self.p.fill(b, 17.0, c.accent);
+        self.p.icon(if f.is_some_and(|f| f.on) { g::PAUSE } else { g::PLAY }, b, 14.0, c.on_accent);
+        self.spot(b, 17.0, Act::Play);
+        let (at, long) = f.map_or((0.0, 0.0), |f| (f.at, f.long));
+        if long <= 0.0 {
+            return self.text(if f.is_some() { "" } else { "Play here" }, rect(a.x + 12.0, a.y, a.w, a.h), 13.0, 400, c.dim);
+        }
+        let t = |s: f32| format!("{}:{:02}", s as u32 / 60, s as u32 % 60);
+        let r = a.cut_right(84.0);
+        self.right(&format!("{} / {}", t(at), t(long)), r, 12.0, c.dim);
+        let line = rect(a.x + 12.0, a.cy() - 2.0, (a.w - 16.0).max(10.0), 4.0);
+        self.p.fill(line, 2.0, c.track);
+        let done = line.w * (at / long).clamp(0.0, 1.0);
+        self.p.fill(rect(line.x, line.y, done, line.h), 2.0, c.accent);
+        self.p.circle(line.x + done, line.cy(), 5.5, c.accent);
+        self.spot(rect(line.x, a.y, line.w, a.h), 0.0, Act::Seek);
+    }
+    /// A file to be read next to the files.
     fn peek(&mut self, k: &Peek, e: &Entry, mut a: Rect) -> f32 {
         let (c, st) = (self.st.pal, self.st);
         a.cut_top(14.0);
@@ -1025,13 +1148,19 @@ impl Board<'_, '_> {
         self.center("Open", open, 13.0, 600, c.text);
         self.spot(open, 12.0, Act::Open);
         top.cut_right(10.0);
-        self.text(&vault::name(&e.path), top, 17.0, 600, c.text);
+        let name = if matches!(k.body, Some(Ok(Body::Note(_)))) { vault::name(&e.path) } else { e.name.clone() };
+        self.text(&name, top, 17.0, 600, c.text);
         let r = a.cut_top(22.0);
-        self.text(&format!("{}, {}", bytes(e.size), when(e.modified, st.clock, st.h24)), r, 12.5, 400, c.dim);
+        let mut say = format!("{}, {}", bytes(e.size), when(e.modified, st.clock, st.h24));
+        if let Some(Ok(Body::Sheets(_, of))) = &k.body {
+            say = format!("{}, {say}", count(*of as usize, "page", "pages"));
+        }
+        self.text(&say, r, 12.5, 400, c.dim);
         a.cut_top(10.0);
         let r = a.cut_top(1.0);
         self.p.fill(r, 0.0, c.line);
-        match &k.page {
+        let mut more = k.cut.then(|| "Open it to read the rest".to_string());
+        let end = match &k.body {
             None => a.y,
             Some(Err(why)) => {
                 a.cut_top(12.0);
@@ -1039,19 +1168,54 @@ impl Board<'_, '_> {
                 self.p.text(why, r, TextStyle { wrap: true, ..style(13.0, 400, c.dim, Align::Left) });
                 a.y
             }
-            Some(Ok(p)) => {
+            Some(Ok(Body::Note(p))) => {
                 self.page_of(p, &k.path, -k.y, p.high);
-                let mut end = k.y + p.high;
-                if k.cut {
-                    let r = rect(a.x, end, a.w, 34.0);
-                    self.p.fill(r, 12.0, c.well);
-                    self.center("Open it to read the rest", r, 13.0, 400, c.text);
-                    self.spot(r, 12.0, Act::Open);
-                    end += 34.0;
-                }
-                end + 14.0
+                k.y + p.high
             }
-        }
+            Some(Ok(Body::Code(p))) => {
+                let top = a.y + 12.0;
+                for l in &p.lines {
+                    self.p.rich(&l.text, a.x, top + l.y, |n| match l.shades.get(n).unwrap_or(&Shade::Plain) {
+                        Shade::Plain => c.text,
+                        Shade::Word => c.accent.mix(c.text, 0.15),
+                        Shade::Key => c.accent.mix(c.text, 0.45),
+                        Shade::Text => c.good,
+                        Shade::Number => c.warn,
+                        Shade::Remark => c.faint,
+                    });
+                }
+                if p.lines.is_empty() {
+                    self.text("There is nothing in it.", rect(a.x, top, a.w, 20.0), 13.0, 400, c.faint);
+                }
+                more = p.cut.then(|| "Open it to read the rest".to_string());
+                top + p.high.max(20.0) + 8.0
+            }
+            Some(Ok(Body::Sheets(v, of))) => {
+                // No surface is higher than this.
+                let most = 15_000.0 / self.p.scale;
+                let (mut y, mut n) = (a.y + 12.0, 0);
+                for b in v {
+                    let h = a.w * b.h as f32 / b.w.max(1) as f32;
+                    if n > 0 && y + h > most {
+                        break;
+                    }
+                    self.p.image(b, rect(a.x, y, a.w, h), 6.0, 1.0);
+                    y += h + 12.0;
+                    n += 1;
+                }
+                let left = *of as usize - n.min(*of as usize);
+                if left > 0 && n == v.len().max(n) && v.len() as u32 >= SHEETS.min(*of) {
+                    more = Some(format!("Open it for {}", count(left, "more page", "more pages")));
+                }
+                y
+            }
+        };
+        let Some(say) = more else { return end + 14.0 };
+        let r = rect(a.x, end, a.w, 34.0);
+        self.p.fill(r, 12.0, c.well);
+        self.center(&say, r, 13.0, 400, c.text);
+        self.spot(r, 12.0, Act::Open);
+        end + 48.0
     }
 
     pub fn pill(&mut self, words: bool) {
@@ -1099,6 +1263,36 @@ impl Board<'_, '_> {
         self.spot(a, 0.0, Act::Edit(Field::Name));
         self.p.stroke(a.inset(1.0, 1.0), 11.0, 1.5, self.st.pal.accent);
         self.typing(b, a.inset(12.0, 0.0), 14.0, "Name");
+    }
+
+    pub fn jump(&mut self) {
+        let (c, st) = (self.st.pal, self.st);
+        let (Some((Field::Jump, b)), Some(j)) = (&st.edit, &st.jump) else { return };
+        let mut a = self.p.area();
+        let field = a.cut_top(JUMP_FIELD);
+        self.p.icon(g::SEARCH, rect(field.x + 18.0, field.y, 24.0, field.h), 17.0, c.dim);
+        self.typing(b, rect(field.x + 54.0, field.y, field.w - 76.0, field.h), 14.0, "Type a few letters of a file, folder or note");
+        self.p.fill(rect(a.x + 16.0, a.y, a.w - 32.0, 1.0), 0.0, c.line);
+        a = rect(a.x + 8.0, a.y + 4.0, a.w - 16.0, a.h);
+        if j.hits.is_empty() {
+            let say = if j.ready { "Nothing is called that" } else { "Looking" };
+            let r = a.cut_top(JUMP_ROW);
+            self.text(say, rect(r.x + 14.0, r.y, r.w, r.h), 13.5, 400, c.faint);
+            return;
+        }
+        for (n, i) in j.hits.iter().enumerate() {
+            let (e, r) = (&j.pool[*i], a.cut_top(JUMP_ROW));
+            let on = n == j.at;
+            if on {
+                self.p.fill(r.inset(0.0, 1.0), 12.0, c.accent.alpha(0.24));
+                self.p.icon(g::ENTER, rect(r.right() - 34.0, r.y, 20.0, r.h), 13.0, c.dim);
+            }
+            self.picture(e, rect(r.x + 12.0, r.cy() - 13.0, 26.0, 26.0), 1.0, 5.0);
+            let t = rect(r.x + 50.0, r.y + 5.0, r.w - 94.0, 19.0);
+            self.text(&e.name, t, 13.5, if on { 600 } else { 400 }, c.text);
+            self.text(&e.under, t.offset(0.0, 17.0), 11.5, 400, c.faint);
+            self.spot(r.inset(0.0, 1.0), 12.0, Act::JumpTo(n));
+        }
     }
 
     fn note_head(&mut self) {
@@ -1303,6 +1497,13 @@ impl Board<'_, '_> {
     }
 }
 
+/// How many pages of a file are shown.
+pub const SHEETS: u32 = 6;
+/// Where the picture of a file is in the details, by the size of those.
+pub fn show_room(w: f32, h: f32) -> Rect {
+    rect(18.0, 56.0, w - 36.0, ((h - 56.0) * 0.42).min(210.0))
+}
+
 /// What to say about a button, and with which keys it can be done as well.
 pub fn tip(st: &State, a: &Act) -> Option<String> {
     let path = |p: &Path| p.to_string_lossy().into_owned();
@@ -1311,6 +1512,8 @@ pub fn tip(st: &State, a: &Act) -> Option<String> {
         Act::Forward => "Forward  (Alt Right)".into(),
         Act::Up => "Up one folder  (Alt Up)".into(),
         Act::Refresh => "Refresh  (F5)".into(),
+        Act::Edit(Field::Search) => "Names here and in all folders below, and words in notes  (Ctrl F)".into(),
+        Act::Jump => "Recent files, and everything below this folder  (Ctrl P)".into(),
         Act::NewTab => "New tab  (Ctrl T)".into(),
         Act::CloseTab(_) => "Close  (Ctrl W)".into(),
         Act::NewFolder => "New folder  (Ctrl Shift N)".into(),
