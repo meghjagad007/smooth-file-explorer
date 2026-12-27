@@ -221,7 +221,7 @@ mod tests {
     }
     #[test]
     fn finds_below_and_inside() {
-        let dir = std::env::temp_dir().join(format!("isles-hunt-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("smooth-explorer-hunt-{}", std::process::id()));
         for d in ["a/deep", "node_modules/x"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
         }

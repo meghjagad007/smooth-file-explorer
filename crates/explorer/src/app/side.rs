@@ -572,7 +572,7 @@ impl App {
         let t = self.st.tab();
         let sel = t.selected();
         let one = match sel[..] {
-            [e] if self.st.kept.details => look::kind(e).filter(|k| !matches!(k, look::Kind::Film | look::Kind::Sound)).map(|k| (k, e.path.clone(), e.modified)),
+            [e] if self.st.kept.details && self.st.prefs.previews => look::kind(e).filter(|k| !matches!(k, look::Kind::Film | look::Kind::Sound)).map(|k| (k, e.path.clone(), e.modified)),
             _ => None,
         };
         let Some((kind, path, modified)) = one else {

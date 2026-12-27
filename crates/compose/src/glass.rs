@@ -264,6 +264,11 @@ impl Glass {
         self.shadow.StartAnimation(h!("Size"), &expr(&HSTRING::from(format!("Vector2(g.w + {}, g.h + {})", r * 2.0, r * 2.0)))?)
     }
 
+    /// Only what is on it shows, for a piece that lies on a larger one.
+    pub fn bare(&self, on: bool) -> Result<()> {
+        [self.backdrop.cast::<Visual>()?, self.tint.cast()?, self.shadow.cast()?, self.rim.cast()?].iter().try_for_each(|v| v.SetIsVisible(!on))
+    }
+
     pub fn resize_overlay(&self, w: f32, h: f32) -> Result<()> {
         let s = Vector2 { X: w, Y: h };
         self.rim.SetSize(s)?;

@@ -2,7 +2,7 @@
 use crate::app::{App, Cmd, Hit, Pointer};
 use crate::model::Mods;
 use crate::{disk, drag};
-use smooth_platform::{clipboard, util};
+use smooth_platform::{bridge, clipboard, util};
 use std::cell::RefCell;
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -16,7 +16,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const CLASS: PCWSTR = w!("Isles");
+const CLASS: PCWSTR = bridge::EXPLORER;
 const TICK: usize = 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_NCMOUSELEAVE: u32 = 0x02A2;
@@ -269,6 +269,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 PostQuitMessage(0);
                 return LRESULT(0);
             }
+            _ if m == bridge::changed() => {
+                then(h, |a| a.look(true));
+                return LRESULT(0);
+            }
             _ => {}
         }
         DefWindowProcW(h, m, w, l)
@@ -289,7 +293,7 @@ pub fn run(at: Option<String>) -> Result<()> {
             return Err(Error::from_thread());
         }
         let kept = App::kept();
-        let h = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, CLASS, w!("Isles"), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 800, None, None, Some(hi.into()), None)?;
+        let h = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, CLASS, w!("Smooth File Explorer"), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 800, None, None, Some(hi.into()), None)?;
         // The glass brings its own shadow, rim and corners.
         let set = |a: DWMWINDOWATTRIBUTE, v: u32| _ = DwmSetWindowAttribute(h, a, &v as *const _ as _, 4);
         set(DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED.0 as u32);
@@ -340,5 +344,5 @@ pub fn run(at: Option<String>) -> Result<()> {
 }
 
 pub fn failed(e: &Error) {
-    unsafe { MessageBoxW(None, &HSTRING::from(format!("Isles cannot start.\n\n{e}")), w!("Isles"), MB_ICONERROR) };
+    unsafe { MessageBoxW(None, &HSTRING::from(format!("Smooth File Explorer cannot start.\n\n{e}")), w!("Smooth File Explorer"), MB_ICONERROR) };
 }

@@ -811,6 +811,7 @@ impl App {
                 self.save();
             }
             Ev::Call(Call::Quit) => self.quit(),
+            Ev::Call(Call::Explorer) => self.open(What::Settings(Page::Explorer), None, None),
             Ev::Call(Call::Show) => self.open(What::Settings(Page::General), None, None),
             Ev::Drop(h, files, text) => self.dropped(h, files, text),
             Ev::Drag(h, at) => self.dragged(h, at),
@@ -1741,6 +1742,7 @@ impl App {
                 }
                 self.st.autostart = crate::install::autostart();
                 self.st.claude_ready = crate::install::claude_ready();
+                self.st.explorer = crate::install::explorer();
             }
             _ => {}
         }
@@ -2191,6 +2193,7 @@ impl App {
         let mut ok = true;
         if u.config {
             ok &= st.cfg.save(&file("config.toml")).is_ok();
+            smooth_platform::bridge::tell_explorers();
         }
         if u.todos {
             ok &= store::save(&file("todos.json"), &st.todos).is_ok();

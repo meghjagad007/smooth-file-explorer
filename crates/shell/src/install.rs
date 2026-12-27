@@ -31,6 +31,14 @@ fn wrong(m: impl std::fmt::Display) -> Error {
     Error::new(E_FAIL, m.to_string())
 }
 
+/// Where the file explorer was installed, and whether folders open there.
+pub fn explorer() -> Option<(String, bool)> {
+    const EXE: &str = "smooth-file-explorer.exe";
+    let exe = folder("LOCALAPPDATA", r"Programs\Smooth File Explorer").join(EXE);
+    let opens = util::reg_text(HKEY_CURRENT_USER, r"Software\Classes\Directory\shell\open\command", "");
+    exe.is_file().then(|| (exe.to_string_lossy().into_owned(), opens.is_some_and(|c| c.to_lowercase().contains(EXE))))
+}
+
 pub fn autostart() -> bool {
     let off = util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP).is_some_and(|b| b.first().is_some_and(|b| b & 1 != 0));
     !off && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some()

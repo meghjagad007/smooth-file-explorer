@@ -309,7 +309,7 @@ mod tests {
     use super::*;
     #[test]
     fn reads_a_real_folder() {
-        let dir = std::env::temp_dir().join(format!("isles-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("smooth-explorer-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("żółw.txt"), b"12345").unwrap();
         let v = folder(&dir).unwrap();

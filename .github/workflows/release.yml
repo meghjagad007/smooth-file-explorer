@@ -1,9 +1,9 @@
 name: release
-# A tag such as isles-0.1.0 makes a draft of a release. Nobody sees it before it is published by hand.
+# A tag such as explorer-0.1.0 makes a draft of a release. Nobody sees it before it is published by hand.
 # A change to this file is tried without the last step.
 on:
   push:
-    tags: ["isles-*"]
+    tags: ["explorer-*"]
   pull_request:
     paths: [".github/workflows/release.yml", "crates/explorer/Cargo.toml", "docs/explorer/CHANGELOG.md"]
 
@@ -28,23 +28,23 @@ jobs:
         run: |
           v="$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/explorer/Cargo.toml)"
           test -n "$v"
-          test -z "$TAG" || test "$TAG" = "isles-$v"
+          test -z "$TAG" || test "$TAG" = "explorer-$v"
           mkdir out
           awk -v v="$v" '/^## /{on = ($2 == v)} on && !/^## /' docs/explorer/CHANGELOG.md > out/notes.md
           grep -q '[^[:space:]]' out/notes.md
           echo "VERSION=$v" >> "$GITHUB_ENV"
       - run: rustup update stable --no-self-update && rustup default stable
-      - run: cargo test --locked -p isles
-      - run: cargo build --release --locked -p isles
+      - run: cargo test --locked -p smooth-file-explorer
+      - run: cargo build --release --locked -p smooth-file-explorer -p smooth-shell
       - name: It says what it should
         shell: pwsh
         run: |
-          $v = (Get-Item target/release/isles.exe).VersionInfo
-          if ($v.ProductName -ne 'Isles' -or -not $v.ProductVersion.StartsWith($env:VERSION)) { $v | Format-List; exit 1 }
-      - run: cp target/release/isles.exe LICENSE out && cd out && sha256sum -t isles.exe > SHA256SUMS.txt
+          $v = (Get-Item target/release/smooth-file-explorer.exe).VersionInfo
+          if ($v.ProductName -ne 'Smooth File Explorer' -or -not $v.ProductVersion.StartsWith($env:VERSION)) { $v | Format-List; exit 1 }
+      - run: cp target/release/smooth-file-explorer.exe target/release/smooth.exe LICENSE out && cd out && sha256sum -t smooth-file-explorer.exe smooth.exe > SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: isles
+          name: smooth-file-explorer
           path: out
           if-no-files-found: error
 
@@ -61,8 +61,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: isles
+          name: smooth-file-explorer
           path: out
       - run: sha256sum --check --strict SHA256SUMS.txt
         working-directory: out
-      - run: gh release create "$TAG" out/isles.exe out/SHA256SUMS.txt out/LICENSE --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "Isles ${TAG#isles-}" --notes-file out/notes.md
+      - run: gh release create "$TAG" out/smooth-file-explorer.exe out/smooth.exe out/SHA256SUMS.txt out/LICENSE --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "Smooth File Explorer ${TAG#explorer-}" --notes-file out/notes.md
