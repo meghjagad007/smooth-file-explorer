@@ -13,9 +13,13 @@ pub enum Place {
     Gallery,
     Computer,
     Folder(PathBuf),
+    /// A workspace, by its name.
+    Space(String),
     /// A file that is read and written here.
     Note(PathBuf),
 }
+
+const SPACE: &str = "workspace:";
 
 impl Place {
     /// What somebody typed, or what was saved.
@@ -25,6 +29,7 @@ impl Place {
             "" | "home" => Place::Home,
             "gallery" => Place::Gallery,
             "this pc" => Place::Computer,
+            low if low.starts_with(SPACE) => Place::Space(s[SPACE.len()..].trim().into()),
             // `C:` alone means the folder the program was in on that drive, which nobody wants.
             _ if s.len() == 2 && s.ends_with(':') => Place::Folder(format!("{}\\", s.to_uppercase()).into()),
             _ => {
@@ -39,6 +44,7 @@ impl Place {
             Place::Home => "Home".into(),
             Place::Gallery => "Gallery".into(),
             Place::Computer => "This PC".into(),
+            Place::Space(n) => format!("{SPACE}{n}"),
             Place::Folder(p) | Place::Note(p) => p.to_string_lossy().into_owned(),
         }
     }
@@ -46,6 +52,7 @@ impl Place {
         match self {
             Place::Folder(p) => folder_name(p),
             Place::Note(p) => p.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+            Place::Space(n) => n.clone(),
             other => other.text(),
         }
     }
@@ -60,6 +67,16 @@ impl Place {
             Place::Note(p) => Some(p),
             _ => None,
         }
+    }
+    pub fn space(&self) -> Option<&str> {
+        match self {
+            Place::Space(n) => Some(n),
+            _ => None,
+        }
+    }
+    /// Home and the gallery come in an order that means something.
+    pub fn sorted(&self) -> bool {
+        matches!(self, Place::Folder(_) | Place::Space(_))
     }
     pub fn parent(&self) -> Option<Place> {
         match self {
@@ -78,7 +95,7 @@ impl Place {
     }
 }
 
-fn folder_name(p: &Path) -> String {
+pub fn folder_name(p: &Path) -> String {
     p.file_name().map_or_else(|| p.to_string_lossy().trim_end_matches('\\').to_string(), |n| n.to_string_lossy().into_owned())
 }
 
@@ -92,6 +109,8 @@ pub struct Entry {
     pub modified: i64,
     pub kind: String,
     pub hidden: bool,
+    /// A workspace remembers it, but it is not there.
+    pub gone: bool,
     /// Free and total bytes of a drive.
     pub space: Option<(u64, u64)>,
 }
@@ -224,7 +243,10 @@ impl Tab {
     pub fn go_back(&mut self) -> bool {
         let Some(p) = self.back.pop() else { return false };
         self.forward.push(self.place.clone());
+        let from = self.place.folder().or(self.place.note()).map(PathBuf::from);
         self.land(p);
+        // Where one comes from is what one looks for, wherever it was listed.
+        self.wanted.extend(from);
         true
     }
     pub fn go_forward(&mut self) -> bool {
@@ -257,8 +279,7 @@ impl Tab {
     fn arrange_keeping(&mut self, keep: BTreeSet<PathBuf>, sort: Sort, down: bool, hidden: bool) {
         let all = &self.all;
         self.shown = (0..all.len()).filter(|&i| hidden || !all[i].hidden).filter(|&i| self.query.trim().is_empty() || search::score(&self.query, &all[i].name).is_some()).collect();
-        // Home and the gallery come in an order that means something.
-        if matches!(self.place, Place::Folder(_)) {
+        if self.place.sorted() {
             self.shown.sort_by(|&a, &b| {
                 let (a, b) = (&all[a], &all[b]);
                 let by = match sort {
@@ -385,7 +406,19 @@ pub const TOP: f32 = 52.0;
 pub const TAB: f32 = 156.0;
 pub const TAB_PLUS: f32 = 44.0;
 
-pub fn isles(w: f32, h: f32, tabs: usize, details: bool) -> Isles {
+/// The least room the islands need to be of use.
+pub const SIDE: (f32, f32) = (168.0, 460.0);
+pub const PANE: f32 = 220.0;
+pub const FILES: f32 = 320.0;
+
+/// Which of the islands at the sides somebody wants, and how wide. 0 leaves that to the window.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Sides {
+    pub side: Option<f32>,
+    pub details: Option<f32>,
+}
+
+pub fn isles(w: f32, h: f32, tabs: usize, want: Sides) -> Isles {
     let mut all = rect(0.0, 0.0, w, h).inset(MARGIN, MARGIN);
     let mut top = all.cut_top(TOP);
     all.cut_top(GAP);
@@ -396,13 +429,23 @@ pub fn isles(w: f32, h: f32, tabs: usize, details: bool) -> Isles {
     let wish = tabs as f32 * TAB + TAB_PLUS + 8.0;
     let tabs = top.cut_left(wish.min(top.w * if w < 900.0 { 0.38 } else { 0.55 }));
     top.cut_left(GAP);
-    let side = (w >= 760.0).then(|| {
-        let s = all.cut_left((w * 0.19).clamp(196.0, 250.0));
+    let or = |own: f32, auto: f32| if own > 0.0 { own } else { auto };
+    // Each leaves enough for the others.
+    let mut left = all.w - FILES;
+    let mut side = want.side.map(|s| or(s, (w * 0.19).clamp(196.0, 250.0)).clamp(SIDE.0, SIDE.1)).filter(|_| left >= SIDE.0 + GAP);
+    let need = side.map_or(0.0, |_| SIDE.0 + GAP);
+    let details = want.details.filter(|_| left >= need + PANE + GAP).map(|d| or(d, (w * 0.24).clamp(250.0, 340.0)).clamp(PANE, left - need - GAP));
+    if let Some(d) = details {
+        left -= d + GAP;
+    }
+    side = side.map(|s| s.min(left - GAP).max(SIDE.0));
+    let side = side.map(|s| {
+        let s = all.cut_left(s);
         all.cut_left(GAP);
         s
     });
-    let details = (details && w >= 980.0).then(|| {
-        let d = all.cut_right((w * 0.24).clamp(250.0, 340.0));
+    let details = details.map(|d| {
+        let d = all.cut_right(d);
         all.cut_right(GAP);
         d
     });
@@ -461,7 +504,7 @@ mod tests {
         assert_eq!(Place::parse(r"C:\"), Place::Folder(r"C:\".into()));
         assert_eq!(Place::parse("\"E:/Work/\""), Place::Folder(r"E:\Work".into()));
         assert_eq!(Place::parse("This PC"), Place::Computer);
-        for p in [Place::Home, Place::Gallery, Place::Computer, Place::Folder(r"C:\Users".into())] {
+        for p in [Place::Home, Place::Gallery, Place::Computer, Place::Space("Trailer cut".into()), Place::Folder(r"C:\Users".into())] {
             assert_eq!(Place::parse(&p.text()), p);
         }
     }
@@ -554,9 +597,13 @@ mod tests {
     }
     #[test]
     fn islands_never_overlap() {
-        for w in [640.0, 800.0, 1000.0, 1280.0, 2560.0] {
+        let wide = [None, Some(0.0), Some(100.0), Some(300.0), Some(5000.0)];
+        let wants = wide.iter().flat_map(|&side| wide.iter().map(move |&details| Sides { side, details }));
+        for (w, want) in [640.0, 720.0, 800.0, 1000.0, 1280.0, 2560.0].iter().flat_map(|&w| wants.clone().map(move |s| (w, s))) {
             for tabs in [1, 3, 20] {
-                let i = isles(w, 700.0, tabs, true);
+                let i = isles(w, 700.0, tabs, want);
+                assert!(i.files.w >= FILES - 0.1 || i.side.is_none() && i.details.is_none(), "{w} {want:?} {i:?}");
+                assert_eq!((i.side.is_some(), i.details.is_some()), (want.side.is_some(), want.details.is_some() && (w > 759.0 || want.side.is_none())));
                 let v: Vec<Rect> = [Some(i.tabs), Some(i.address), Some(i.search), Some(i.buttons), i.side, Some(i.files), i.details].into_iter().flatten().collect();
                 for (n, a) in v.iter().enumerate() {
                     assert!(a.w > 90.0 && a.x >= MARGIN && a.right() <= w - MARGIN + 0.1, "{w} {tabs} {a:?}");

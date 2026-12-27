@@ -1,5 +1,5 @@
 //! The window: one without a frame, whose islands are drawn by the compositor and whose gaps move it.
-use crate::app::{App, Cmd, Hit};
+use crate::app::{App, Cmd, Hit, Pointer};
 use crate::model::Mods;
 use crate::{disk, drag};
 use smooth_platform::{clipboard, util};
@@ -72,7 +72,15 @@ fn obey(h: HWND, c: Cmd) {
             Cmd::LetGo => drag::let_go(),
             Cmd::Capture(true) => _ = SetCapture(h),
             Cmd::Capture(false) => _ = ReleaseCapture(),
-            Cmd::Cursor(text) => _ = LoadCursorW(None, if text { IDC_IBEAM } else { IDC_ARROW }).map(|c| SetCursor(Some(c))),
+            Cmd::Cursor(p) => {
+                let c = match p {
+                    Pointer::Arrow => IDC_ARROW,
+                    Pointer::Text => IDC_IBEAM,
+                    Pointer::Hand => IDC_HAND,
+                    Pointer::Wide => IDC_SIZEWE,
+                };
+                _ = LoadCursorW(None, c).map(|c| SetCursor(Some(c)));
+            }
         }
     }
 }
@@ -191,8 +199,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 return LRESULT(0);
             }
             WM_SETCURSOR if l.0 as u32 & 0xffff == HTCLIENT => {
-                let text = with(|a| a.over_text).unwrap_or(false);
-                obey(h, Cmd::Cursor(text));
+                let p = with(|a| a.pointer).unwrap_or(Pointer::Arrow);
+                obey(h, Cmd::Cursor(p));
                 return LRESULT(1);
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {

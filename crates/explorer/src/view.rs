@@ -4,6 +4,7 @@ use crate::md::{self, Kind, Link};
 use crate::model::*;
 use crate::note::pos;
 use crate::page::Page;
+use crate::shelf::{Item as Thing, Shelf};
 use crate::vault::{self, Vault};
 use serde::{Deserialize, Serialize};
 use smooth_compose::{Align, Bitmap, Painter, TextStyle};
@@ -15,6 +16,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 /// Glyphs of Segoe Fluent Icons.
 pub mod g {
@@ -61,6 +63,11 @@ pub mod g {
     pub const ITALIC: char = '\u{E8DB}';
     pub const TASK: char = '\u{E73A}';
     pub const CODE: char = '\u{E943}';
+    pub const PIN: char = '\u{E718}';
+    pub const UNPIN: char = '\u{E77A}';
+    pub const SPACE: char = '\u{E81E}';
+    pub const LESS: char = '\u{E738}';
+    pub const SIDE: char = '\u{E8A0}';
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -77,6 +84,8 @@ pub enum Isle {
     Note,
     /// Over the name of a file, while it gets another.
     Name,
+    /// What a button does, after some time over it.
+    Tip,
     Menu,
 }
 
@@ -132,6 +141,30 @@ pub enum Act {
     /// Whether other programs open folders here.
     Default,
     Deselect,
+    /// Put something on the side, or take it from there.
+    Pin(PathBuf),
+    Unpin(PathBuf),
+    UsualPins,
+    /// Show or hide what is in a workspace.
+    Fold(String),
+    NewSpace,
+    NameSpace(String),
+    CloseSpace(String),
+    /// Which workspace should this go into?
+    SpaceMenu,
+    /// What is selected goes into a workspace, or into a new one.
+    AddTo(Option<String>),
+    /// What is selected leaves the workspace in front. The files stay.
+    TakeOut,
+    TakeFrom(String, PathBuf),
+    /// A file in its folder, or in a workspace.
+    Show(PathBuf),
+    Kept(String, PathBuf),
+    InTab(Place),
+    CloseOthers(usize),
+    Reopen,
+    PropertiesOf(PathBuf),
+    Side,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -142,6 +175,50 @@ pub struct Spot {
     pub glow: f32,
 }
 
+/// What a row on the side stands for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Row {
+    Pins,
+    Pin(usize),
+    Spaces,
+    Space(usize),
+    Kept(usize, usize),
+    Drive(usize),
+}
+/// Something held by the mouse among others like it: which one, and where its top or left is now.
+#[derive(Clone, Copy, Debug)]
+pub struct Lift {
+    pub isle: Isle,
+    pub n: usize,
+    pub at: f32,
+}
+/// One that made room, and how far it was from where it belongs.
+#[derive(Clone, Copy, Debug)]
+pub struct Slide {
+    pub isle: Isle,
+    pub n: usize,
+    pub by: f32,
+    pub since: Instant,
+}
+pub const SLIDE: Duration = Duration::from_millis(170);
+impl Slide {
+    pub fn now(&self) -> f32 {
+        let t = (self.since.elapsed().as_secs_f32() / SLIDE.as_secs_f32()).min(1.0);
+        self.by * (1.0 - t).powi(3)
+    }
+}
+/// A note that is read without being opened.
+pub struct Peek {
+    pub path: PathBuf,
+    pub modified: i64,
+    /// `None` until it is read.
+    pub page: Option<Result<Page, String>>,
+    /// Only its beginning is shown.
+    pub cut: bool,
+    /// Where it begins in its island.
+    pub y: f32,
+}
+
 /// What is remembered from one time to the next.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -150,6 +227,10 @@ pub struct Kept {
     pub grid: bool,
     pub icon: f32,
     pub details: bool,
+    pub side: bool,
+    /// How wide those are. 0: as the window sees fit.
+    pub side_width: f32,
+    pub details_width: f32,
     pub hidden: bool,
     pub sort: Sort,
     pub down: bool,
@@ -160,7 +241,21 @@ pub struct Kept {
 }
 impl Default for Kept {
     fn default() -> Self {
-        Kept { place: String::new(), grid: true, icon: 72.0, details: true, hidden: false, sort: Sort::Name, down: false, window: None, maximised: false, accent: "#8b7cff".into() }
+        Kept {
+            place: String::new(),
+            grid: true,
+            icon: 72.0,
+            details: true,
+            side: true,
+            side_width: 0.0,
+            details_width: 0.0,
+            hidden: false,
+            sort: Sort::Name,
+            down: false,
+            window: None,
+            maximised: false,
+            accent: "#8b7cff".into(),
+        }
     }
 }
 
@@ -223,7 +318,13 @@ pub struct State {
     pub firm: Vec<PathBuf>,
     pub hover: Option<(Isle, usize)>,
     pub maximised: bool,
-    pub side_scroll: f32,
+    pub shelf: Shelf,
+    /// What is pinned until somebody changes it.
+    pub usual: Vec<Thing>,
+    pub lift: Option<Lift>,
+    pub slides: Vec<Slide>,
+    pub peek: Option<Peek>,
+    pub tip: Option<String>,
     pub pics: RefCell<Pics>,
     /// The notes that tabs show.
     pub pages: HashMap<PathBuf, Page>,
@@ -233,6 +334,32 @@ impl State {
     /// The note in front.
     pub fn page(&self) -> Option<&Page> {
         self.pages.get(self.tab().place.note()?)
+    }
+    pub fn pins(&self) -> &[Thing] {
+        self.shelf.pins.as_deref().unwrap_or(&self.usual)
+    }
+    /// The user's own folders have names of their own.
+    pub fn called(&self, p: &Path) -> String {
+        self.known.iter().chain(&self.drives).find(|k| crate::ops::same(&k.path, p)).map_or_else(|| folder_name(p), |k| k.name.clone())
+    }
+    /// How far one of a row is from where it belongs, or where it is held.
+    fn aside(&self, isle: Isle, n: usize) -> f32 {
+        self.slides.iter().filter(|s| s.isle == isle && s.n == n).map(|s| s.now()).sum()
+    }
+    fn held(&self, isle: Isle, n: usize) -> Option<f32> {
+        self.lift.filter(|l| l.isle == isle && l.n == n).map(|l| l.at)
+    }
+    /// The held one is painted last, over the others.
+    fn order(&self, isle: Isle, len: usize) -> Vec<usize> {
+        let mut v: Vec<usize> = (0..len).collect();
+        if let Some(l) = self.lift.filter(|l| l.isle == isle && l.n < len) {
+            v.remove(l.n);
+            v.push(l.n);
+        }
+        v
+    }
+    pub fn sides(&self) -> Sides {
+        Sides { side: self.kept.side.then_some(self.kept.side_width), details: self.kept.details.then_some(self.kept.details_width) }
     }
     pub fn writing(&self) -> bool {
         self.page().is_some_and(|p| !p.read)
@@ -250,7 +377,7 @@ impl State {
     }
     /// Whether something can be moved, renamed and deleted. Drives and the user's own main folders stay.
     pub fn loose(&self, e: &Entry) -> bool {
-        e.space.is_none() && self.loose_path(&e.path)
+        e.space.is_none() && !e.gone && self.loose_path(&e.path)
     }
     pub fn loose_path(&self, p: &Path) -> bool {
         p.parent().is_some() && !self.known.iter().map(|k| &k.path).chain(&self.firm).any(|k| crate::ops::same(k, p))
@@ -272,12 +399,20 @@ pub struct Board<'a, 'p> {
     pub caret: Option<Rect>,
     /// Where the text being typed starts, which is outside when it is long.
     pub text_x: f32,
+    pub rows: Vec<(Rect, Row)>,
+    /// Lies behind everything and glides: the tab or the place in front.
+    pub mark: Option<(Rect, f32, Color)>,
 }
 
 const fn style(size: f32, weight: u16, color: Color, align: Align) -> TextStyle {
     TextStyle { size, weight, align, color, wrap: false }
 }
 
+impl<'a, 'p> Board<'a, 'p> {
+    pub fn new(p: &'a mut Painter<'p>, st: &'a State) -> Board<'a, 'p> {
+        Board { p, st, spots: vec![], caret: None, text_x: 0.0, rows: vec![], mark: None }
+    }
+}
 impl Board<'_, '_> {
     fn text(&self, s: &str, r: Rect, size: f32, weight: u16, color: Color) {
         self.p.text(s, r, style(size, weight, color, Align::Left));
@@ -352,18 +487,23 @@ impl Board<'_, '_> {
         let n = self.st.tabs.len();
         let room = a.w - TAB_PLUS + 6.0;
         let each = (room / n as f32).min(TAB);
-        for (i, t) in self.st.tabs.iter().enumerate() {
-            let r = rect(a.x + i as f32 * each, a.y, each - 4.0, a.h);
+        // Two spots for every tab, so that their numbers tell which one it is.
+        let mut spots = vec![Spot { r: Rect::default(), act: Act::Back, glow: 0.0 }; 2 * n];
+        for i in self.st.order(Isle::Tabs, n) {
+            let t = &self.st.tabs[i];
+            let x = self.st.held(Isle::Tabs, i).unwrap_or(a.x + i as f32 * each + self.st.aside(Isle::Tabs, i));
+            let r = rect(x, a.y, each - 4.0, a.h);
+            (spots[2 * i].act, spots[2 * i + 1].act) = (Act::Tab(i), Act::Tab(i));
             if r.w < 14.0 {
-                let none = Spot { r: Rect::default(), act: Act::Tab(i), glow: 0.0 };
-                self.spots.extend([none.clone(), none]);
                 continue;
             }
             let on = i == self.st.now;
-            if on {
-                self.p.fill(r, 19.0, c.raised);
+            if self.st.held(Isle::Tabs, i).is_some() {
+                self.lifted(r, 19.0);
+            } else if on {
+                self.mark = Some((r, 19.0, c.raised));
             }
-            self.spot(r, 19.0, Act::Tab(i));
+            spots[2 * i] = Spot { r, act: Act::Tab(i), glow: 19.0 };
             let cross = on && r.w > 62.0 || matches!(self.st.hover, Some((Isle::Tabs, s)) if s / 2 == i) && r.w > 90.0;
             let mut text = rect(r.x + 12.0, r.y, r.w - 20.0, r.h);
             if r.w > 84.0 {
@@ -377,12 +517,10 @@ impl Board<'_, '_> {
             let x = rect(r.right() - 30.0, r.cy() - 12.0, 24.0, 24.0);
             if cross {
                 self.p.icon(g::CLOSE, x, 10.0, c.dim);
-                self.spot(x, 12.0, Act::CloseTab(i));
-            } else {
-                // Two spots for every tab, so that their numbers tell which one it is.
-                self.spot(rect(0.0, 0.0, 0.0, 0.0), 0.0, Act::Tab(i));
+                spots[2 * i + 1] = Spot { r: x, act: Act::CloseTab(i), glow: 12.0 };
             }
         }
+        self.spots.extend(spots);
         let plus = rect(a.x + n as f32 * each + 1.0, a.cy() - 17.0, 34.0, 34.0);
         self.button(g::ADD, plus, 13.0, true, Act::NewTab);
     }
@@ -393,6 +531,7 @@ impl Board<'_, '_> {
             Place::Home => self.p.icon(g::HOME, r, size, c.text),
             Place::Gallery => self.p.icon(g::PICTURE, r, size, c.text),
             Place::Computer => self.p.icon(g::COMPUTER, r, size, c.text),
+            Place::Space(_) => self.p.icon(g::SPACE, r, size, c.accent),
             Place::Note(_) => self.p.icon(g::NOTE, r, size, c.text),
             Place::Folder(p) => self.picture(&Entry { path: p.clone(), dir: true, ..Default::default() }, r, 1.0, 0.0),
         }
@@ -488,36 +627,87 @@ impl Board<'_, '_> {
 
     /// Returns how high everything is.
     pub fn side(&mut self) -> f32 {
-        let (c, all) = (self.st.pal, self.p.area());
-        let mut a = rect(10.0, 10.0 - self.st.side_scroll, all.w - 20.0, 1e4);
-        let top = a.y;
-        let here = self.st.tab().place.clone();
+        const ROW: f32 = 36.0;
+        const SMALL: f32 = 30.0;
+        let (c, st, all) = (self.st.pal, self.st, self.p.area());
+        let mut a = rect(10.0, 10.0, all.w - 20.0, 1e5);
         for (glyph, p) in [(g::HOME, Place::Home), (g::PICTURE, Place::Gallery)] {
-            let r = a.cut_top(36.0);
-            self.row(r, &here, &p);
+            let r = a.cut_top(ROW);
             self.p.icon(glyph, rect(r.x + 10.0, r.y, 20.0, r.h), 16.0, c.text);
-            self.text(&p.title(), rect(r.x + 42.0, r.y, r.w - 48.0, r.h), 13.5, 400, c.text);
+            self.row(r, &p.title(), Act::Go(p));
         }
-        let label = |b: &Self, a: &mut Rect, s: &str| {
-            a.cut_top(10.0);
-            let r = a.cut_top(26.0);
-            b.text(s, rect(r.x + 10.0, r.y, r.w, r.h), 12.0, 600, c.faint);
-        };
-        label(self, &mut a, "Pinned");
-        for e in &self.st.known {
-            let r = a.cut_top(36.0);
-            self.row(r, &here, &Place::Folder(e.path.clone()));
-            self.picture(e, rect(r.x + 10.0, r.cy() - 10.0, 20.0, 20.0), 1.0, 0.0);
-            self.text(&e.name, rect(r.x + 42.0, r.y, r.w - 48.0, r.h), 13.5, 400, c.text);
+
+        let r = self.label(&mut a, "Pinned");
+        self.rows.push((r, Row::Pins));
+        let pins = st.pins();
+        let first = a.cut_top(ROW * pins.len() as f32);
+        for n in st.order(Isle::Side, pins.len()) {
+            let i = &pins[n];
+            let held = st.held(Isle::Side, n);
+            let y = held.unwrap_or(first.y + n as f32 * ROW + st.aside(Isle::Side, n));
+            let r = rect(first.x, y, first.w, ROW);
+            if held.is_some() {
+                self.lifted(r.inset(0.0, 1.0), 12.0);
+            }
+            self.rows.push((r, Row::Pin(n)));
+            self.picture(&Entry { path: i.path.clone(), dir: i.dir, ..Default::default() }, rect(r.x + 10.0, r.cy() - 10.0, 20.0, 20.0), 1.0, 0.0);
+            self.row(r, &st.called(&i.path), if i.dir { Act::Go(Place::Folder(i.path.clone())) } else { Act::Show(i.path.clone()) });
         }
-        label(self, &mut a, "Drives");
-        let r = a.cut_top(36.0);
-        self.row(r, &here, &Place::Computer);
+        if pins.is_empty() {
+            let r = a.cut_top(ROW);
+            self.text("Drag folders here", rect(r.x + 10.0, r.y, r.w, r.h), 12.5, 400, c.faint);
+            self.rows.push((r, Row::Pins));
+        }
+
+        let r = self.label(&mut a, "Workspaces");
+        self.rows.push((r, Row::Spaces));
+        self.button(g::ADD, rect(r.right() - 30.0, r.cy() - 13.0, 26.0, 26.0), 11.0, true, Act::NewSpace);
+        for (n, s) in st.shelf.spaces.iter().enumerate() {
+            let r = a.cut_top(ROW);
+            self.rows.push((r, Row::Space(n)));
+            self.p.icon(g::SPACE, rect(r.x + 10.0, r.y, 20.0, r.h), 16.0, c.accent);
+            self.row(r, &s.name, Act::Go(Place::Space(s.name.clone())));
+            if s.items.is_empty() {
+                continue;
+            }
+            let fold = rect(r.right() - 32.0, r.cy() - 13.0, 26.0, 26.0);
+            self.p.icon(if s.open { g::DOWN } else { g::RIGHT }, fold, 9.0, c.dim);
+            self.spot(fold, 9.0, Act::Fold(s.name.clone()));
+            if !s.open {
+                continue;
+            }
+            const MOST: usize = 14;
+            for (m, i) in s.items.iter().enumerate().take(MOST) {
+                let r = a.cut_top(SMALL);
+                let r = rect(r.x + 18.0, r.y, r.w - 18.0, r.h);
+                self.rows.push((r, Row::Kept(n, m)));
+                self.picture(&Entry { path: i.path.clone(), dir: i.dir, ..Default::default() }, rect(r.x + 10.0, r.cy() - 8.0, 16.0, 16.0), 1.0, 0.0);
+                self.row(r, &st.called(&i.path), if i.dir { Act::Go(Place::Folder(i.path.clone())) } else { Act::Kept(s.name.clone(), i.path.clone()) });
+            }
+            if s.items.len() > MOST {
+                let r = a.cut_top(SMALL);
+                let r = rect(r.x + 18.0, r.y, r.w - 18.0, r.h);
+                self.row(r, &format!("{} more", s.items.len() - MOST), Act::Go(Place::Space(s.name.clone())));
+            }
+        }
+        if st.shelf.spaces.is_empty() {
+            let r = a.cut_top(56.0);
+            let r = r.inset(1.0, 1.0);
+            self.rows.push((r, Row::Spaces));
+            self.p.stroke(r, 12.0, 1.0, c.line);
+            self.center("Drag files and folders here", rect(r.x + 6.0, r.y + 9.0, r.w - 12.0, 18.0), 12.0, 400, c.dim);
+            self.center("to keep them together", rect(r.x + 6.0, r.y + 26.0, r.w - 12.0, 18.0), 12.0, 400, c.faint);
+            self.spot(r, 12.0, Act::NewSpace);
+        }
+
+        self.label(&mut a, "Drives");
+        let r = a.cut_top(ROW);
         self.p.icon(g::COMPUTER, rect(r.x + 10.0, r.y, 20.0, r.h), 16.0, c.text);
-        self.text("This PC", rect(r.x + 42.0, r.y, r.w - 48.0, r.h), 13.5, 400, c.text);
-        for d in &self.st.drives {
+        self.row(r, "This PC", Act::Go(Place::Computer));
+        for (n, d) in st.drives.iter().enumerate() {
             let r = a.cut_top(52.0);
-            self.row(r, &here, &Place::Folder(d.path.clone()));
+            self.rows.push((r, Row::Drive(n)));
+            self.row(r, "", Act::Go(Place::Folder(d.path.clone())));
             self.picture(d, rect(r.x + 8.0, r.cy() - 12.0, 24.0, 24.0), 1.0, 0.0);
             let (free, total) = d.space.unwrap_or((0, 1));
             let t = rect(r.x + 42.0, r.y + 8.0, r.w - 84.0, 18.0);
@@ -526,13 +716,32 @@ impl Board<'_, '_> {
             let full = 1.0 - free as f32 / total.max(1) as f32;
             self.p.ring(r.right() - 24.0, r.cy(), 10.5, 3.5, full, if full > 0.92 { c.bad } else { c.accent }, c.track);
         }
-        a.y - top + 20.0
+        a.y + 10.0
     }
-    fn row(&mut self, r: Rect, here: &Place, p: &Place) {
-        if here == p {
-            self.p.fill(r.inset(0.0, 1.0), 12.0, self.st.pal.accent.alpha(0.24));
+    /// Behind something in the hand. What it passes over does not shine through.
+    fn lifted(&self, r: Rect, radius: f32) {
+        let c = self.st.pal;
+        self.p.fill(r, radius, if c.dark { smooth_core::color::rgb(0x2a2740) } else { Color::WHITE });
+        self.p.stroke(r.inset(0.5, 0.5), radius, 1.0, c.accent);
+    }
+    fn label(&self, a: &mut Rect, s: &str) -> Rect {
+        a.cut_top(8.0);
+        let r = a.cut_top(28.0);
+        self.text(s, rect(r.x + 10.0, r.y, r.w - 44.0, r.h), 12.0, 600, self.st.pal.faint);
+        r
+    }
+    /// The words of a row, and what a click on it does.
+    fn row(&mut self, r: Rect, name: &str, act: Act) {
+        let c = self.st.pal;
+        // The first one that leads here is lit, the others are not.
+        if self.mark.is_none() && matches!(&act, Act::Go(p) if *p == self.st.tab().place) {
+            self.mark = Some((r.inset(0.0, 1.0), 12.0, c.accent.alpha(0.24)));
         }
-        self.spot(r.inset(0.0, 1.0), 12.0, Act::Go(p.clone()));
+        let small = r.h < 32.0;
+        let left = if small { 34.0 } else { 42.0 };
+        let end = if matches!(act, Act::Go(Place::Space(_))) && !small { 36.0 } else { 6.0 };
+        self.text(name, rect(r.x + left, r.y, r.w - left - end, r.h), if small { 12.5 } else { 13.5 }, 400, c.text);
+        self.spot(r.inset(0.0, 1.0), if small { 9.0 } else { 12.0 }, act);
     }
 
     pub fn head(&mut self) {
@@ -557,27 +766,39 @@ impl Board<'_, '_> {
         let pane = a.cut_right(36.0).center(36.0, 34.0);
         self.p.icon(g::PANE, pane, 15.0, if st.kept.details { c.accent } else { c.dim });
         self.spot(pane, 10.0, Act::Details);
-        if matches!(t.place, Place::Folder(_)) {
-            let r = a.cut_right(84.0).center(80.0, 34.0);
-            self.p.icon(g::SORT, rect(r.x + 6.0, r.y, 20.0, r.h), 14.0, c.dim);
-            self.text("Sort", rect(r.x + 32.0, r.y, 32.0, r.h), 13.5, 400, c.text);
-            self.p.icon(g::DOWN, rect(r.x + 60.0, r.y, 16.0, r.h), 8.0, c.dim);
+        if t.place.sorted() {
+            let small = self.p.size.0 < 480.0;
+            let w = if small { 36.0 } else { 80.0 };
+            let r = a.cut_right(w + 4.0).center(w, 34.0);
+            self.p.icon(g::SORT, rect(r.x + 8.0, r.y, 20.0, r.h), 14.0, c.dim);
+            if !small {
+                self.text("Sort", rect(r.x + 32.0, r.y, 32.0, r.h), 13.5, 400, c.text);
+                self.p.icon(g::DOWN, rect(r.x + 60.0, r.y, 16.0, r.h), 8.0, c.dim);
+            }
             self.spot(r, 10.0, Act::SortMenu);
         }
-        if matches!(t.place, Place::Folder(_)) {
+        if let Place::Folder(p) = &t.place {
             let r = a.cut_right(40.0).center(36.0, 34.0);
             self.button(g::NEW_FOLDER, r, 15.0, true, Act::NewFolder);
+            let r = a.cut_right(38.0).center(36.0, 34.0);
+            let on = st.shelf.pinned(&st.usual, p);
+            self.p.icon(g::PIN, r, 15.0, if on { c.accent } else { c.dim });
+            self.spot(r, 10.0, if on { Act::Unpin(p.clone()) } else { Act::Pin(p.clone()) });
         }
         let title = t.place.title();
         let w = self.p.measure(&title, 18.0, 600).min(a.w - 70.0).max(0.0) + 1.0;
-        self.text(&title, a.cut_left(w), 18.0, 600, c.text);
+        let r = a.cut_left(w);
+        self.text(&title, r, 18.0, 600, c.text);
+        if let Place::Space(n) = &t.place {
+            self.spot(rect(r.x - 8.0, 11.0, r.w + 16.0, 34.0), 10.0, Act::NameSpace(n.clone()));
+        }
         a.cut_left(12.0);
         if !t.loading {
             let n = t.shown.len();
             self.text(&count(n, "item", "items"), rect(a.x, a.y + 2.0, a.w, a.h), 12.5, 400, c.faint);
         }
         if !st.kept.grid {
-            let sorted = matches!(t.place, Place::Folder(_));
+            let sorted = t.place.sorted();
             let cols = Columns::new(rect(10.0, 56.0, self.p.size.0 - 20.0, 26.0));
             for (s, r, name) in [(Sort::Name, Some(cols.name), "Name"), (Sort::Date, cols.date, "Date modified"), (Sort::Kind, cols.kind, "Type"), (Sort::Size, cols.size, "Size")] {
                 let Some(r) = r else { continue };
@@ -624,7 +845,7 @@ impl Board<'_, '_> {
     }
     fn tile(&self, e: &Entry, r: Rect, on: bool, focus: bool) {
         let c = self.st.pal;
-        let (icon, pale) = (self.st.kept.icon, if e.hidden || self.st.cut.contains(&e.path) { 0.5 } else { 1.0 });
+        let (icon, pale) = (self.st.kept.icon, if e.hidden || e.gone || self.st.cut.contains(&e.path) { 0.5 } else { 1.0 });
         let r = r.inset(4.0, 3.0);
         self.chosen(r, 14.0, on, focus);
         let wide = (r.w - 16.0).min(icon * 1.4);
@@ -641,7 +862,7 @@ impl Board<'_, '_> {
         }
     }
     fn line(&self, e: &Entry, r: Rect, on: bool, focus: bool) {
-        let (c, pale) = (self.st.pal, if e.hidden || self.st.cut.contains(&e.path) { 0.5 } else { 1.0 });
+        let (c, pale) = (self.st.pal, if e.hidden || e.gone || self.st.cut.contains(&e.path) { 0.5 } else { 1.0 });
         self.chosen(r.inset(0.0, 1.0), 10.0, on, focus);
         let cols = Columns::new(r);
         self.picture(e, rect(r.x + 10.0, r.cy() - 10.0, 20.0, 20.0), pale, 3.0);
@@ -665,21 +886,35 @@ impl Board<'_, '_> {
     /// Instead of files, when there are none.
     pub fn nothing(&mut self) {
         let (c, a, t) = (self.st.pal, self.p.area(), self.st.tab());
+        let mut more = "";
         let (glyph, say) = match &t.error {
             _ if t.loading => return,
             Some(e) => (g::INFO, e.clone()),
             None if !t.query.is_empty() => (g::SEARCH, format!("Nothing here matches \"{}\".", t.query)),
-            None => (g::FOLDER, "This folder is empty.".into()),
+            None if t.place.space().is_some() => {
+                more = "They stay where they are. A workspace only keeps them at hand.";
+                (g::SPACE, "Drag files and folders here".into())
+            }
+            None => {
+                more = "Drop something here, or make a folder with Ctrl Shift N.";
+                (g::FOLDER, "This folder is empty.".into())
+            }
         };
         self.p.icon(glyph, rect(a.x, a.cy() - 60.0, a.w, 50.0), 34.0, c.faint);
         self.center(&say, rect(a.x + 20.0, a.cy(), a.w - 40.0, 24.0), 14.0, 400, c.dim);
+        self.center(more, rect(a.x + 20.0, a.cy() + 26.0, a.w - 40.0, 20.0), 12.5, 400, c.faint);
     }
 
-    pub fn details(&mut self) {
+    /// Returns how high everything is, if that may be more than there is room for.
+    pub fn details(&mut self) -> f32 {
         let (c, st, t) = (self.st.pal, self.st, self.st.tab());
         let mut a = self.p.area().inset(18.0, 0.0);
         if let Some((p, path)) = st.page().zip(t.place.note()) {
-            return self.note_details(p, path, a);
+            self.note_details(p, path, a);
+            return 0.0;
+        }
+        if let Some((k, e)) = st.peek.as_ref().zip(t.selected().first()).filter(|(k, e)| k.path == e.path && t.sel.len() == 1) {
+            return self.peek(k, e, a);
         }
         let head = a.cut_top(56.0);
         self.text("Details", head, 16.0, 600, c.text);
@@ -696,10 +931,20 @@ impl Board<'_, '_> {
                 let files = t.shown.iter().filter(|&&i| !t.all[i].dir);
                 let (n, size) = files.fold((0, 0), |(n, s), &i| (n + 1, s + t.all[i].size));
                 let mut f = vec![];
-                if matches!(t.place, Place::Folder(_)) && !t.loading {
+                if t.place.sorted() && !t.loading {
                     f = vec![("Folders", (t.shown.len() - n).to_string()), ("Files", n.to_string()), ("Size of files", bytes(size))];
                 }
-                (here.name.clone(), if t.place.folder().is_some() { here.kind.clone() } else { count(t.shown.len(), "item", "items") }, f)
+                (
+                    here.name.clone(),
+                    if t.place.folder().is_some() {
+                        here.kind.clone()
+                    } else if t.place.space().is_some() {
+                        "Workspace".into()
+                    } else {
+                        count(t.shown.len(), "item", "items")
+                    },
+                    f,
+                )
             }
             [e] => {
                 self.picture(e, if e.pictured() { show } else { show.center(112.0, 112.0) }, 1.0, 12.0);
@@ -766,6 +1011,45 @@ impl Board<'_, '_> {
                 let r = a.cut_top(38.0);
                 self.picture(e, rect(r.x, r.cy() - 14.0, 36.0, 28.0), 1.0, 5.0);
                 self.text(&e.name, rect(r.x + 48.0, r.y, r.w - 48.0, r.h), 13.0, 400, c.text);
+            }
+        }
+        0.0
+    }
+    /// A note to be read next to the files.
+    fn peek(&mut self, k: &Peek, e: &Entry, mut a: Rect) -> f32 {
+        let (c, st) = (self.st.pal, self.st);
+        a.cut_top(14.0);
+        let mut top = a.cut_top(34.0);
+        let open = top.cut_right(74.0);
+        self.p.fill(open, 12.0, c.accent.alpha(if c.dark { 0.24 } else { 0.16 }));
+        self.center("Open", open, 13.0, 600, c.text);
+        self.spot(open, 12.0, Act::Open);
+        top.cut_right(10.0);
+        self.text(&vault::name(&e.path), top, 17.0, 600, c.text);
+        let r = a.cut_top(22.0);
+        self.text(&format!("{}, {}", bytes(e.size), when(e.modified, st.clock, st.h24)), r, 12.5, 400, c.dim);
+        a.cut_top(10.0);
+        let r = a.cut_top(1.0);
+        self.p.fill(r, 0.0, c.line);
+        match &k.page {
+            None => a.y,
+            Some(Err(why)) => {
+                a.cut_top(12.0);
+                let r = a.cut_top(60.0);
+                self.p.text(why, r, TextStyle { wrap: true, ..style(13.0, 400, c.dim, Align::Left) });
+                a.y
+            }
+            Some(Ok(p)) => {
+                self.page_of(p, &k.path, -k.y, p.high);
+                let mut end = k.y + p.high;
+                if k.cut {
+                    let r = rect(a.x, end, a.w, 34.0);
+                    self.p.fill(r, 12.0, c.well);
+                    self.center("Open it to read the rest", r, 13.0, 400, c.text);
+                    self.spot(r, 12.0, Act::Open);
+                    end += 34.0;
+                }
+                end + 14.0
             }
         }
     }
@@ -857,9 +1141,15 @@ impl Board<'_, '_> {
     }
     /// What lies between two heights of a note. The painter's origin is at `top`.
     pub fn page(&mut self, top: f32, bottom: f32) {
+        let st = self.st;
+        if let Some(p) = st.page() {
+            self.page_of(p, st.tab().place.note().unwrap_or(Path::new("")), top, bottom);
+        }
+    }
+    fn page_of(&mut self, p: &Page, here: &Path, top: f32, bottom: f32) {
         let (c, st) = (self.st.pal, self.st);
-        let Some(p) = st.page() else { return };
-        let here = st.tab().place.note().unwrap_or(Path::new(""));
+        // Until its neighbours are known, no link looks like it leads nowhere.
+        let known = st.vault.root == vault::root(here);
         let (from, to) = p.note.selection();
         let caret = p.note.caret.line;
         let seen = p.between(top, bottom);
@@ -932,7 +1222,7 @@ impl Board<'_, '_> {
                     x if x & md::SIGN != 0 => c.faint,
                     _ if k.link > 0 => match &b.links[k.link as usize - 1] {
                         // Nobody has written that one yet.
-                        Link::Note(to) if st.vault.find(to, here).is_none() => c.accent.alpha(0.6),
+                        Link::Note(to) if known && st.vault.find(to, here).is_none() => c.accent.alpha(0.6),
                         _ => c.accent,
                     },
                     x if x & md::TAG != 0 => c.accent,
@@ -941,8 +1231,8 @@ impl Board<'_, '_> {
                 }
             });
         }
-        if p.note.lines.len() == 1 && p.note.lines[0].is_empty() && top == 0.0 {
-            self.text(if p.read { "Nothing is written here yet." } else { "Write something" }, rect(p.x, 12.0, p.w, 25.0), 15.0, 400, c.faint);
+        if p.note.lines.len() == 1 && p.note.lines[0].is_empty() && top <= 0.0 {
+            self.text(if p.read { "Nothing is written here yet." } else { "Write something" }, rect(p.x, 12.0 - top, p.w, 25.0), 15.0, 400, c.faint);
         }
     }
     fn note_details(&mut self, p: &Page, path: &Path, mut a: Rect) {
@@ -988,6 +1278,13 @@ impl Board<'_, '_> {
         }
     }
 
+    pub fn tip(&mut self) {
+        let c = self.st.pal;
+        if let Some(t) = &self.st.tip {
+            self.center(t, self.p.area().inset(10.0, 0.0), 12.5, 400, c.text);
+        }
+    }
+
     pub fn menu(&mut self, items: &[Item]) {
         let c = self.st.pal;
         let mut a = self.p.area().inset(6.0, 6.0);
@@ -1005,6 +1302,45 @@ impl Board<'_, '_> {
         }
     }
 }
+
+/// What to say about a button, and with which keys it can be done as well.
+pub fn tip(st: &State, a: &Act) -> Option<String> {
+    let path = |p: &Path| p.to_string_lossy().into_owned();
+    Some(match a {
+        Act::Back => "Back  (Alt Left)".into(),
+        Act::Forward => "Forward  (Alt Right)".into(),
+        Act::Up => "Up one folder  (Alt Up)".into(),
+        Act::Refresh => "Refresh  (F5)".into(),
+        Act::NewTab => "New tab  (Ctrl T)".into(),
+        Act::CloseTab(_) => "Close  (Ctrl W)".into(),
+        Act::NewFolder => "New folder  (Ctrl Shift N)".into(),
+        Act::NewNote => "New note  (Ctrl N)".into(),
+        Act::SortMenu => "Sort".into(),
+        Act::Details if st.kept.details => "Hide details  (Alt P)".into(),
+        Act::Details => "Show details  (Alt P)".into(),
+        Act::Grid(true) => "Icons".into(),
+        Act::Grid(false) => "List".into(),
+        Act::Pin(_) => "Pin to the side".into(),
+        Act::Unpin(_) => "Unpin".into(),
+        Act::NewSpace => "New workspace".into(),
+        Act::NameSpace(_) | Act::Rename => "Rename  (F2)".into(),
+        Act::Fold(_) => "Show what is in it".into(),
+        Act::Around("**") => "Bold  (Ctrl B)".into(),
+        Act::Around("*") => "Italic  (Ctrl I)".into(),
+        Act::Around(_) => "Code".into(),
+        Act::NoteLink => "Link to a note  (Ctrl K)".into(),
+        Act::Task => "Task  (Ctrl Enter)".into(),
+        Act::TakeOut => "Take out of the workspace. The files stay".into(),
+        Act::Delete => "To the Recycle Bin  (Del)".into(),
+        Act::Tab(i) => match &st.tabs.get(*i)?.place {
+            Place::Folder(p) | Place::Note(p) => path(p),
+            _ => return None,
+        },
+        Act::Go(Place::Folder(p)) | Act::Show(p) | Act::Kept(_, p) => path(p),
+        _ => return None,
+    })
+}
+pub const TIP_HEIGHT: f32 = 32.0;
 
 pub const PILL_HEIGHT: f32 = 48.0;
 pub const NOTE_HEIGHT: f32 = 44.0;
@@ -1031,9 +1367,14 @@ fn pill_acts(st: &State) -> Vec<(char, &'static str, Act)> {
         if sel.len() == 1 {
             v.push((g::RENAME, "Rename", Act::Rename));
         }
-        v.push((g::DELETE, "Delete", Act::Delete));
+        if st.tab().place.space().is_none() {
+            v.push((g::DELETE, "Delete", Act::Delete));
+        }
     } else {
         v.push((g::LINK, "Copy path", Act::CopyPath));
+    }
+    if st.tab().place.space().is_some() {
+        v.push((g::LESS, "Take out", Act::TakeOut));
     }
     v
 }

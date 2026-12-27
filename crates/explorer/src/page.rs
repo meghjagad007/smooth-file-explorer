@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-pub const PAD: f32 = 28.0;
+const PAD: f32 = 28.0;
 /// Longer lines are hard to read.
 const WIDEST: f32 = 760.0;
 const PICTURE: f32 = 260.0;
@@ -57,6 +57,8 @@ pub struct Page {
     /// The page inside the island: from where, and how wide.
     pub x: f32,
     pub w: f32,
+    /// Room on both sides.
+    pad: f32,
     /// Going up and down keeps to this.
     goal: Option<f32>,
     /// Headings: how deep, what, and in which line.
@@ -74,10 +76,14 @@ pub enum On {
 
 impl Page {
     pub fn new(note: Note) -> Page {
-        Page { words: note.words(), note, ..Default::default() }
+        Page { words: note.words(), note, pad: PAD, ..Default::default() }
+    }
+    /// To be read next to the files.
+    pub fn beside(note: Note) -> Page {
+        Page { read: true, pad: 18.0, ..Page::new(note) }
     }
     pub fn lay(&mut self, sh: &Shared, width: f32, path: &Path) {
-        let w = (width - 2.0 * PAD).clamp(120.0, WIDEST);
+        let w = (width - 2.0 * self.pad).clamp(120.0, WIDEST);
         self.x = ((width - w) / 2.0).round();
         if self.w != w {
             self.blocks.clear();
