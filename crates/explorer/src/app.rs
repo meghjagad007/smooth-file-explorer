@@ -1,4 +1,6 @@
 //! The program behind the window: what happens, and what has to be drawn because of it.
+mod side;
+
 use crate::disk::{self, Link, Msg, Pictures, Watch};
 use crate::drag::{how, How, Wish};
 use crate::md::Link as To;
@@ -6,6 +8,7 @@ use crate::model::*;
 use crate::note::{is_note, stamp, Note, Pos};
 use crate::ops::{self, Job, Outcome, Undo};
 use crate::page::{On, Page};
+use crate::shelf::{Item as Thing, Shelf};
 use crate::system;
 use crate::vault;
 use crate::view::*;
@@ -49,7 +52,16 @@ pub enum Cmd {
     /// Whatever other programs gave us is not needed any more.
     LetGo,
     Capture(bool),
-    Cursor(bool),
+    Cursor(Pointer),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pointer {
+    Arrow,
+    Text,
+    Hand,
+    /// Something can be made wider.
+    Wide,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -71,10 +83,41 @@ enum Down {
     Bar(f32),
     /// Letters of a note are being selected.
     Page,
+    /// The gap next to an island, and how far from its edge it was taken.
+    Grip(Isle, f32),
+    /// One of the pins or tabs, and how far from its beginning it was taken.
+    Row(Isle, f32),
+}
+
+/// Where files that are held would go.
+#[derive(Clone, Debug, PartialEq)]
+enum Aim {
+    Folder(PathBuf),
+    /// Pinned, before the one with this number.
+    Pin(usize),
+    Space(String),
+    NewSpace,
+}
+
+/// How to take something back.
+enum Step {
+    Files(Undo),
+    /// The pins and workspaces as they were.
+    Shelf(Shelf),
+}
+impl Step {
+    fn name(&self) -> &'static str {
+        match self {
+            Step::Files(u) => u.name(),
+            Step::Shelf(_) => "Undo last change",
+        }
+    }
 }
 
 /// Units of the files painted at a time.
 const TILE: f32 = 420.0;
+/// How high a pin is.
+const PIN_ROW: f32 = 36.0;
 /// Room at the end, so that the pill does not lie on the last files.
 const TAIL: f32 = 76.0;
 
@@ -82,11 +125,21 @@ struct Panel {
     glass: Glass,
     /// Moves with the glass; everything of the island is in here.
     root: ContainerVisual,
+    /// Holds what is painted, which may be higher than the island.
+    scroller: ContainerVisual,
     layer: Layer,
+    /// What is in front among others: a tab, a place.
+    mark: Frame,
     hover: Frame,
+    bar: Frame,
     spots: Vec<Spot>,
     /// In units, where it rests.
     at: Rect,
+    scroll: Animated,
+    /// How high everything in it is. 0: it fits.
+    high: f32,
+    /// The heights its edges were made soft for.
+    soft: Option<(f32, f32)>,
 }
 
 impl Panel {
@@ -101,14 +154,27 @@ impl Panel {
         glass.pin(&root, FAR.0, FAR.1)?;
         glass.content.Children()?.InsertAtTop(&root)?;
         let layer = gfx.layer()?;
-        let hover = Frame::new(gfx, FAR, 0.0, pal.glow)?;
-        root.Children()?.InsertAtTop(&hover.visual)?;
-        root.Children()?.InsertAtTop(&layer.visual)?;
+        let scroller = gfx.compositor.CreateContainerVisual()?;
+        let frame = |c| Frame::new(gfx, FAR, 0.0, c);
+        let (mark, hover, bar) = (frame(pal.glow)?, frame(pal.glow)?, frame(pal.faint)?);
+        for v in [&mark.visual, &hover.visual] {
+            scroller.Children()?.InsertAtTop(v)?;
+        }
+        scroller.Children()?.InsertAtTop(&layer.visual)?;
+        root.Children()?.InsertAtTop(&scroller)?;
+        root.Children()?.InsertAtTop(&bar.visual)?;
         parent.Children()?.InsertAtTop(&glass.root)?;
-        Ok(Panel { glass, root, layer, hover, spots: vec![], at: Rect::default() })
+        Ok(Panel { glass, root, scroller, layer, mark, hover, bar, spots: vec![], at: Rect::default(), scroll: Animated::new(0.0), high: 0.0, soft: None })
     }
     fn spot_at(&self, x: f32, y: f32) -> Option<usize> {
         self.spots.iter().rposition(|s| s.r.contains(x, y))
+    }
+    /// From the window to what is painted in here.
+    fn inside(&self, x: f32, y: f32) -> (f32, f32) {
+        (x - self.at.x, y - self.at.y + self.scroll.value(Instant::now()))
+    }
+    fn room(&self) -> f32 {
+        Some(self.high - self.at.h).filter(|r| *r > 8.0).unwrap_or(0.0)
     }
 }
 
@@ -141,7 +207,7 @@ struct Held {
     loose: bool,
     at: (f32, f32),
     /// Where they would go, and how.
-    aim: Option<(PathBuf, How)>,
+    aim: Option<(Aim, How)>,
     /// The tab they are over, and since when.
     tab: Option<(usize, Instant)>,
 }
@@ -151,14 +217,15 @@ const TAB_WAIT: Duration = Duration::from_millis(600);
 struct Menu {
     panel: Panel,
     items: Vec<Item>,
+    /// The one chosen with the keys.
+    at: Option<usize>,
 }
 
 pub struct App {
     pub cmds: Vec<Cmd>,
     /// Milliseconds after which `tick` wants to be called.
     pub wait: Option<u32>,
-    /// The pointer is over something to type in.
-    pub over_text: bool,
+    pub pointer: Pointer,
     /// How wide the pill is decides whether it has words.
     pill_words: bool,
     win: isize,
@@ -194,19 +261,33 @@ pub struct App {
     typed: (String, Instant),
     high: u16,
     title: String,
-    side_high: f32,
+    /// What the rows on the side are.
+    rows: Vec<(Rect, Row)>,
+    /// Shows that a gap can be moved, and where a pin would go.
+    grip: Frame,
+    insert: Frame,
+    /// Where the button went down.
+    pressed: (f32, f32),
+    /// Places come from this side: 1 is deeper, -1 is back.
+    way: f32,
+    /// Places of tabs that were closed.
+    closed: Vec<Place>,
+    menu_at: (f32, f32),
+    /// When to say what a button does.
+    tip: Option<(Instant, Isle, usize)>,
     /// Where the text starts that is being typed, inside its island.
     text_x: f32,
     /// When `tick` is needed.
     due: Vec<Instant>,
     note_end: Instant,
-    undo: Vec<Undo>,
+    undo: Vec<Step>,
     /// Jobs that have not ended yet.
     busy: usize,
     /// The window was closed, but there is work to finish.
     closing: bool,
     /// What gets a new name. A new folder first has to be listed.
     naming: Option<PathBuf>,
+    naming_space: Option<String>,
     name_new: Option<PathBuf>,
     /// Bring what is selected into view once it is listed.
     show: bool,
@@ -223,6 +304,9 @@ pub struct App {
 
 fn kept_file() -> PathBuf {
     util::data_dir().join("explorer.json")
+}
+fn shelf_file() -> PathBuf {
+    util::data_dir().join("places.json")
 }
 fn quick(s: Option<Spring>) -> Option<Spring> {
     s.map(|s| Spring::new(s.omega, 1.0))
@@ -274,7 +358,7 @@ impl App {
         let plain = |s: f32| GlassStyle::new(&gfx, Backdrop::Solid, dpi, s);
         let (style, lifted) = (plain(1.0)?, plain(1.0)?);
         let mut panels = vec![];
-        for i in [Isle::Tabs, Isle::Address, Isle::Search, Isle::Buttons, Isle::Side, Isle::Details, Isle::Files, Isle::Pill, Isle::Note, Isle::Name] {
+        for i in [Isle::Tabs, Isle::Address, Isle::Search, Isle::Buttons, Isle::Side, Isle::Details, Isle::Files, Isle::Pill, Isle::Note, Isle::Name, Isle::Tip] {
             panels.push((i, Panel::new(&gfx, &root, &style, &pal, floats(i))?));
         }
         let host = &panels.iter().find(|p| p.0 == Isle::Files).unwrap().1;
@@ -303,6 +387,10 @@ impl App {
         let caret = Caret::new(&gfx, pal.text)?;
         caret.visual.SetIsVisible(false)?;
         root.Children()?.InsertAtTop(&caret.visual)?;
+        let grip = Frame::new(&gfx, FAR, 0.0, pal.faint)?;
+        root.Children()?.InsertAtTop(&grip.visual)?;
+        let insert = Frame::new(&gfx, FAR, 0.0, pal.accent)?;
+        panels.iter().find(|p| p.0 == Isle::Side).unwrap().1.scroller.Children()?.InsertAtTop(&insert.visual)?;
 
         let mut place = opened(whole(Place::parse(&expand(&at.unwrap_or_else(|| kept.place.clone())))));
         // Another file is shown in its folder.
@@ -312,13 +400,14 @@ impl App {
         }
         let mut tab = Tab::new(place);
         tab.wanted.extend(file);
-        let known = disk::known().into_iter().map(|(name, path)| Entry { name: name.into(), path, dir: true, ..Default::default() }).collect();
+        let known: Vec<Entry> = disk::known().into_iter().map(|(name, path)| Entry { name: name.into(), path, dir: true, ..Default::default() }).collect();
+        let usual = known.iter().map(|k| Thing { path: k.path.clone(), dir: true }).collect();
         let pics = RefCell::new(Pics::new(Pictures::new(&link)));
         let motion = Motion { style: Style::Springy, speed: Speed::Normal, reduced: false };
         let mut a = App {
             cmds: vec![],
             wait: None,
-            over_text: false,
+            pointer: Pointer::Arrow,
             pill_words: false,
             win: util::id(win),
             st: State {
@@ -341,7 +430,12 @@ impl App {
                     .collect(),
                 hover: None,
                 maximised: false,
-                side_scroll: 0.0,
+                shelf: store::load(&shelf_file()),
+                usual,
+                lift: None,
+                slides: vec![],
+                peek: None,
+                tip: None,
                 pages: HashMap::new(),
                 vault: Default::default(),
                 pics,
@@ -373,7 +467,14 @@ impl App {
             typed: (String::new(), Instant::now()),
             high: 0,
             title: String::new(),
-            side_high: 0.0,
+            rows: vec![],
+            grip,
+            insert,
+            pressed: (0.0, 0.0),
+            way: 0.0,
+            closed: vec![],
+            menu_at: (0.0, 0.0),
+            tip: None,
             text_x: 0.0,
             due: vec![],
             note_end: Instant::now(),
@@ -381,6 +482,7 @@ impl App {
             busy: 0,
             closing: false,
             naming: None,
+            naming_space: None,
             name_new: None,
             show: false,
             cut: 0,
@@ -460,11 +562,13 @@ impl App {
         for (i, p) in &self.panels {
             let _ = p.glass.style(if floats(*i) { &self.lifted } else { &self.style }, &pal);
             let _ = p.hover.color(&self.gfx, pal.glow);
+            let _ = p.bar.color(&self.gfx, pal.faint.alpha(pal.faint.a * 0.6));
         }
+        let _ = self.insert.color(&self.gfx, pal.accent);
         let f = &self.files;
         let _ = f.hover.color(&self.gfx, pal.glow);
         let _ = f.band.color(&self.gfx, pal.accent.alpha(0.2));
-        let _ = f.bar.color(&self.gfx, pal.faint);
+        let _ = f.bar.color(&self.gfx, pal.faint.alpha(pal.faint.a * 0.6));
         self.close_menu();
         self.all_dirty();
         self.relay = true;
@@ -512,7 +616,8 @@ impl App {
             self.open_note(p.into(), ticket);
         } else {
             self.watch = place.folder().and_then(|p| Watch::new(&self.link, ticket, p));
-            disk::list(&self.link, ticket, place);
+            let items = place.space().and_then(|n| self.st.shelf.space(n)).map(|s| s.items.clone()).unwrap_or_default();
+            disk::list(&self.link, ticket, place, items);
         }
         self.st.clock = util::local_now();
         let title = format!("{} - Isles", self.st.tab().place.title());
@@ -534,6 +639,7 @@ impl App {
         self.load();
         let at = self.st.tab().scroll;
         self.scroll_to(at, None);
+        self.want_peek();
         self.relay = true;
         self.all_dirty();
     }
@@ -542,6 +648,7 @@ impl App {
             self.stop_typing();
             return self.load();
         }
+        self.way = if self.st.tab().place.parent().as_ref() == Some(&p) { -1.0 } else { 1.0 };
         self.tab_mut().go(p);
         self.arrived();
     }
@@ -549,6 +656,7 @@ impl App {
     pub fn travel(&mut self, back: bool) {
         let t = self.tab_mut();
         if if back { t.go_back() } else { t.go_forward() } {
+            self.way = if back { -1.0 } else { 1.0 };
             self.arrived();
         }
     }
@@ -562,6 +670,7 @@ impl App {
         self.dirty.insert(Isle::Tabs);
         if show {
             self.st.now += 1;
+            self.way = 1.0;
             self.arrived();
         }
     }
@@ -571,7 +680,8 @@ impl App {
             return;
         }
         self.remember_scroll();
-        self.st.tabs.remove(i);
+        self.closed.push(self.st.tabs.remove(i).place);
+        self.way = 0.0;
         if i < self.st.now || self.st.now == self.st.tabs.len() {
             self.st.now -= 1;
         }
@@ -603,6 +713,7 @@ impl App {
                         continue;
                     }
                     self.relay = true;
+                    self.want_peek();
                     self.dirty.extend([Isle::Files, Isle::Details, Isle::Pill]);
                     if let Some(p) = self.name_new.take() {
                         self.start_name(p);
@@ -615,8 +726,12 @@ impl App {
                         }
                     }
                     if std::mem::take(&mut self.fresh) {
-                        let time = self.st.motion.content_in();
-                        let _ = fade(&self.files.scroller, Some(0.0), 1.0, time, Duration::ZERO);
+                        let (time, by) = (self.st.motion.content_in(), std::mem::take(&mut self.way) * 26.0 * self.k);
+                        let on = quick(self.st.motion.follow());
+                        for v in [self.files.scroller.cast::<Visual>(), self.files.none.visual.cast()].into_iter().flatten() {
+                            let _ = fade(&v, Some(0.0), 1.0, time, Duration::ZERO);
+                            let _ = go(&v, h!("Offset.X"), Some(by), 0.0, on, Duration::ZERO);
+                        }
                         if let Some(f) = self.st.tab().focus {
                             self.reveal(f, None);
                         }
@@ -641,6 +756,26 @@ impl App {
                 }
                 Msg::Accent(_) => {}
                 Msg::Done(o) => self.done(o),
+                Msg::Peek(path, modified, text) => {
+                    let Some(k) = self.st.peek.as_mut().filter(|k| k.path == path && k.modified == modified) else { continue };
+                    // More than a glance is what opening it is for.
+                    const LINES: usize = 140;
+                    let first = k.page.is_none();
+                    k.page = Some(text.map(|t| {
+                        let mut n = Note::new(&t);
+                        k.cut = n.lines.len() > LINES;
+                        n.lines.truncate(LINES);
+                        Page::beside(n)
+                    }));
+                    self.dirty.insert(Isle::Details);
+                    if first {
+                        self.fade_details();
+                    }
+                    let root = vault::root(&path);
+                    if self.st.vault.root != root {
+                        disk::vault(&self.link, root);
+                    }
+                }
                 Msg::Vault(v) => {
                     self.st.vault = v;
                     self.redo = true;
@@ -681,7 +816,7 @@ impl App {
         if let Some(f) = from {
             self.files.scroll.go(now, f, None);
         }
-        if y != self.files.scroll.target() && self.naming.is_some() {
+        if y != self.files.scroll.target() && self.is_naming() {
             self.stop_typing();
         }
         self.files.scroll.go(now, y, on);
@@ -718,13 +853,14 @@ impl App {
     pub fn wheel(&mut self, x: i32, y: i32, by: f32, m: Mods) {
         let (x, y) = self.units(x, y);
         self.close_menu();
-        if self.panel(Isle::Side).at.contains(x, y) && self.panel(Isle::Side).glass.visible() {
-            let room = (self.side_high - self.panel(Isle::Side).at.h).max(0.0);
-            let to = (self.st.side_scroll - by * 72.0).clamp(0.0, room);
-            if to != self.st.side_scroll {
-                self.st.side_scroll = to;
-                self.dirty.insert(Isle::Side);
+        let over = [Isle::Side, Isle::Details].into_iter().find(|i| self.panel(*i).glass.visible() && self.panel(*i).at.contains(x, y));
+        self.hide_tip();
+        if let Some(i) = over.filter(|i| *i == Isle::Side || self.panel(*i).room() > 0.0) {
+            if self.naming_space.is_some() {
+                self.stop_typing();
             }
+            let on = quick(self.st.motion.follow());
+            self.pan(i, self.panel(i).scroll.target() - by * 90.0, on);
         } else if m.ctrl {
             self.zoom(by.signum());
         } else {
@@ -769,8 +905,9 @@ impl App {
     }
 
     fn lay(&mut self) {
-        let spring = self.st.motion.panel().filter(|_| self.placed);
-        let n = isles(self.size.0 as f32 / self.k, self.size.1 as f32 / self.k, self.st.tabs.len(), self.st.kept.details);
+        // Under a hand everything stays under the hand.
+        let spring = self.st.motion.panel().filter(|_| self.placed && !matches!(self.down, Some(Down::Grip(..))));
+        let n = isles(self.size.0 as f32 / self.k, self.size.1 as f32 / self.k, self.st.tabs.len(), self.st.sides());
         for (i, r) in [
             (Isle::Tabs, Some(n.tabs)),
             (Isle::Address, Some(n.address)),
@@ -813,6 +950,16 @@ impl App {
             let (_, t) = self.st.edit.as_ref().filter(|e| e.0 == Field::Name && self.st.page().is_some())?;
             let w = (self.gfx.shared.measure(&t.text, 14.0, 400, None).0 + 36.0).clamp(220.0, 460.0_f32.min(v.w - 220.0).max(221.0));
             Some(rect(v.x + 10.0, v.y - 46.0, w, 36.0))
+        });
+        // That of a workspace is on the side, or above what is in it.
+        let r = r.or_else(|| {
+            let old = self.naming_space.as_ref()?;
+            let n = self.st.shelf.spaces.iter().position(|s| s.name == *old)?;
+            let side = self.panel(Isle::Side);
+            match self.rows.iter().find(|r| r.1 == Row::Space(n)).filter(|_| side.glass.visible()) {
+                Some((r, _)) => Some(rect(side.at.x + r.x + 30.0, side.at.y + r.y - side.scroll.target(), r.w - 26.0, 36.0)),
+                None => Some(rect(v.x + 10.0, self.panel(Isle::Files).at.y + 10.0, 260.0_f32.min(v.w - 20.0), 36.0)),
+            }
         });
         let on = quick(self.st.motion.follow());
         self.settle(Isle::Name, r, on);
@@ -868,7 +1015,7 @@ impl App {
         p.at = r;
         let radius = if matches!(i, Isle::Tabs | Isle::Address | Isle::Search | Isle::Buttons | Isle::Pill | Isle::Note) {
             r.h / 2.0
-        } else if i == Isle::Name {
+        } else if matches!(i, Isle::Name | Isle::Tip) {
             12.0
         } else {
             22.0
@@ -888,10 +1035,15 @@ impl App {
         let (mut spots, mut caret, mut high) = (vec![], None, 0.0);
         let words = self.pill_words;
         let mut text_x = 0.0;
+        if i == Isle::Details {
+            self.lay_peek();
+        }
         let items = self.menu.as_ref().map(|m| &m.items[..]).unwrap_or_default();
-        let h = if i == Isle::Files { self.st.head() } else { at.h };
+        let long = matches!(i, Isle::Side | Isle::Details);
+        let h = if i == Isle::Files { self.st.head() } else { at.h.max(self.panel(i).high) };
+        let (mut rows, mut mark) = (vec![], None);
         self.panel(i).layer.paint(at.w, h, self.k, |p| {
-            let mut b = Board { p, st: &self.st, spots: vec![], caret: None, text_x: 0.0 };
+            let mut b = Board::new(p, &self.st);
             match i {
                 Isle::Tabs => b.tabs(),
                 Isle::Address => b.address(),
@@ -899,18 +1051,40 @@ impl App {
                 Isle::Buttons => b.buttons(),
                 Isle::Side => high = b.side(),
                 Isle::Files => b.head(),
-                Isle::Details => b.details(),
+                Isle::Details => high = b.details(),
+                Isle::Tip => b.tip(),
                 Isle::Pill => b.pill(words),
                 Isle::Note => b.note(),
                 Isle::Name => b.name(),
                 Isle::Menu => b.menu(items),
             }
             (spots, caret, text_x) = (b.spots, b.caret, b.text_x);
+            (rows, mark) = (b.rows, b.mark);
         })?;
+        if long && self.panel(i).high != high {
+            self.panel_mut(i).high = high;
+            if at.h.max(high) != h {
+                return self.paint(i);
+            }
+        }
         self.st.pics.borrow_mut().missed.clear();
         self.panel_mut(i).spots = spots;
         if i == Isle::Side {
-            self.side_high = high;
+            self.rows = rows;
+        }
+        if long {
+            self.fit(i)?;
+        }
+        if matches!(i, Isle::Side | Isle::Tabs) {
+            let on = self.st.motion.follow().filter(|_| self.st.lift.is_none());
+            let (p, time) = (self.panel(i), self.st.motion.content_in());
+            match mark {
+                Some((r, q, col)) => {
+                    p.mark.color(&self.gfx, col)?;
+                    p.mark.go(r.scale(self.k), q * self.k, on, time)?;
+                }
+                None => p.mark.hide(time)?,
+            }
         }
         if matches!((i, &self.st.edit), (Isle::Address, Some((Field::Address, _))) | (Isle::Search, Some((Field::Search, _))) | (Isle::Name, Some((Field::Name, _)))) {
             self.text_x = text_x;
@@ -934,7 +1108,7 @@ impl App {
         }
         if empty {
             if all {
-                self.files.none.paint(v.w, v.h, self.k, |p| Board { p, st: &self.st, spots: vec![], caret: None, text_x: 0.0 }.nothing())?;
+                self.files.none.paint(v.w, v.h, self.k, |p| Board::new(p, &self.st).nothing())?;
             }
             return Ok(());
         }
@@ -965,7 +1139,7 @@ impl App {
             }
             let Some(t) = self.files.tiles.get_mut(&i).filter(|t| t.stale || t.layer.stale()) else { continue };
             t.layer.paint(v.w, high.min((total - y).max(1.0)), self.k, |p| {
-                let mut b = Board { p, st: &self.st, spots: vec![], caret: None, text_x: 0.0 };
+                let mut b = Board::new(p, &self.st);
                 if paper.is_some() {
                     b.page(y, y + high)
                 } else {
@@ -993,6 +1167,17 @@ impl App {
         if self.st.note.is_some() && now >= self.note_end {
             self.st.note = None;
             self.lay_note();
+        }
+        if !self.st.slides.is_empty() {
+            self.dirty.extend(self.st.slides.iter().map(|s| s.isle));
+            self.st.slides.retain(|s| s.since.elapsed() < SLIDE);
+            self.after(8);
+        }
+        if let Some((_, i, n)) = self.tip.filter(|t| now >= t.0) {
+            self.tip = None;
+            if self.st.hover == Some((i, n)) && self.down.is_none() && self.menu.is_none() && self.held.is_none() {
+                self.show_tip(i, n);
+            }
         }
         let mut again = false;
         for (_, p) in &self.panels {
@@ -1024,11 +1209,19 @@ impl App {
     fn island(&self, x: f32, y: f32) -> Option<(Isle, Option<usize>)> {
         let menu = self.menu.as_ref().map(|m| (Isle::Menu, &m.panel));
         let all = menu.into_iter().chain(self.panels.iter().rev().map(|p| (p.0, &p.1)));
-        all.filter(|p| p.1.glass.visible() && p.1.at.contains(x, y)).map(|(i, p)| (i, p.spot_at(x - p.at.x, y - p.at.y))).next()
+        all.filter(|p| p.0 != Isle::Tip && p.1.glass.visible() && p.1.at.contains(x, y))
+            .map(|(i, p)| {
+                let (x, y) = p.inside(x, y);
+                (i, p.spot_at(x, y))
+            })
+            .next()
     }
     pub fn under(&self, x: i32, y: i32) -> Hit {
         let (x, y) = self.units(x, y);
         if self.menu.is_some() || self.down.is_some() {
+            return Hit::Client;
+        }
+        if self.grip_at(x, y).is_some() {
             return Hit::Client;
         }
         match self.island(x, y) {
@@ -1059,7 +1252,17 @@ impl App {
         }
         match self.down.take() {
             None => self.point_at(x, y),
-            Some(Down::Spot(i, n)) => self.down = Some(Down::Spot(i, n)),
+            Some(Down::Spot(i, n)) => {
+                let far = (x - self.pressed.0).abs().max((y - self.pressed.1).abs()) > 6.0;
+                if !far || !self.pick_up(i, n) {
+                    self.down = Some(Down::Spot(i, n));
+                }
+            }
+            Some(Down::Grip(i, by)) => {
+                self.widen(i, x - by);
+                self.down = Some(Down::Grip(i, by));
+            }
+            Some(Down::Row(i, grab)) => self.carry(i, grab, x, y),
             Some(Down::Item(f, from, late)) => {
                 // A hand is never quite still.
                 if (x - from.0).abs().max((y - from.1).abs()) < 5.0 {
@@ -1124,11 +1327,33 @@ impl App {
         let on = quick(self.st.motion.follow());
         let time = self.st.motion.content_out();
         let k = self.k;
-        let hit = self.island(x, y);
+        let grip = self.grip_at(x, y).filter(|_| self.menu.is_none() && self.held.is_none());
+        self.show_grip(grip, false);
+        let hit = self.island(x, y).filter(|_| grip.is_none());
         let spot = hit.and_then(|(i, n)| Some((i, n?)));
-        self.over_text = spot.is_some_and(|(i, n)| matches!(self.panel(i).spots[n].act, Act::Edit(_)));
+        self.pointer = match spot {
+            _ if grip.is_some() => Pointer::Wide,
+            Some((i, n)) if matches!(self.panel(i).spots[n].act, Act::Edit(_)) => Pointer::Text,
+            None if matches!(hit, Some((Isle::Details, _))) && matches!(self.on_peek(x, y), Some(On::Link(..) | On::Task(_))) => Pointer::Hand,
+            _ => Pointer::Arrow,
+        };
         if self.st.hover != spot {
             let was = std::mem::replace(&mut self.st.hover, spot);
+            // One button after the other says what it does without waiting again.
+            let soon = self.st.tip.is_some();
+            self.hide_tip();
+            if let Some((i, n)) = spot.filter(|_| self.held.is_none()) {
+                let slow = matches!(self.panel(i).spots[n].act, Act::Go(_) | Act::Show(_) | Act::Kept(..) | Act::Tab(_));
+                let wait = Duration::from_millis(if slow {
+                    1100
+                } else if soon {
+                    60
+                } else {
+                    600
+                });
+                self.tip = Some((Instant::now() + wait, i, n));
+                self.after(wait.as_millis() as u32 + 1);
+            }
             if let Some((i, _)) = was.filter(|w| spot.is_none_or(|s| s.0 != w.0)) {
                 let _ = self.panel(i).hover.hide(time);
             }
@@ -1144,7 +1369,13 @@ impl App {
             }
         }
         if matches!(hit, Some((Isle::Files, None))) && self.view().contains(x, y) {
-            self.over_text = matches!(self.on_page(x, y), Some(On::Text(_)));
+            let read = !self.st.writing();
+            self.pointer = match self.on_page(x, y) {
+                Some(On::Text(_)) => Pointer::Text,
+                Some(On::Link(..)) if !read => Pointer::Text,
+                Some(On::Link(..) | On::Task(_)) => Pointer::Hand,
+                None => Pointer::Arrow,
+            };
         }
         let file = if matches!(hit, Some((Isle::Files, None))) { self.file_at(x, y) } else { None };
         let f = &self.files;
@@ -1165,6 +1396,7 @@ impl App {
     }
     /// The frame of the window was pressed.
     pub fn elsewhere(&mut self) {
+        self.hide_tip();
         self.close_menu();
         self.leave_typing();
     }
@@ -1174,6 +1406,20 @@ impl App {
         let hit = self.island(x, y);
         if self.menu.is_some() && !matches!(hit, Some((Isle::Menu, _))) {
             return self.close_menu();
+        }
+        self.pressed = (x, y);
+        self.hide_tip();
+        if let Some(i) = self.grip_at(x, y) {
+            self.leave_typing();
+            if twice {
+                *self.width(i) = 0.0;
+                self.relay = true;
+                return self.all_dirty();
+            }
+            let at = self.panel(i).at;
+            self.down = Some(Down::Grip(i, x - if i == Isle::Side { at.right() } else { at.x }));
+            self.show_grip(Some(i), true);
+            return self.cmds.push(Cmd::Capture(true));
         }
         let Some((i, spot)) = hit else { return };
         let field = spot.and_then(|n| if let Act::Edit(f) = self.panel(i).spots[n].act { Some(f) } else { None });
@@ -1197,7 +1443,17 @@ impl App {
         if let Some(n) = spot {
             let _ = self.panel(i).hover.squeeze(2.0 * self.k, self.st.motion.feedback());
             self.down = Some(Down::Spot(i, n));
+            if let Act::Show(p) | Act::Kept(_, p) = &self.panel(i).spots[n].act {
+                if twice {
+                    let p = p.clone();
+                    self.down = None;
+                    self.open(p);
+                }
+            }
             return;
+        }
+        if i == Isle::Details {
+            return self.press_peek(x, y, twice);
         }
         if i != Isle::Files {
             return;
@@ -1257,6 +1513,8 @@ impl App {
                 self.chosen();
             }
             Some(Down::Band(..)) => _ = self.files.band.hide(self.st.motion.content_out()),
+            Some(Down::Grip(..)) => self.show_grip(None, false),
+            Some(Down::Row(..)) => self.put_down(),
             _ => {}
         }
         if let Some((x, y)) = self.mouse {
@@ -1264,8 +1522,11 @@ impl App {
         }
     }
     pub fn lost(&mut self) {
-        if let Some(Down::Band(..)) = self.down.take() {
-            let _ = self.files.band.hide(Duration::ZERO);
+        match self.down.take() {
+            Some(Down::Band(..)) => _ = self.files.band.hide(Duration::ZERO),
+            Some(Down::Grip(..)) => self.show_grip(None, false),
+            Some(Down::Row(..)) => self.put_down(),
+            _ => {}
         }
     }
     pub fn middle(&mut self, x: i32, y: i32) {
@@ -1292,11 +1553,30 @@ impl App {
         let loose = files.iter().all(|f| self.st.loose_path(f));
         self.held = Some(Held { files, loose, at: (0.0, 0.0), aim: None, tab: None });
     }
-    /// The folder at a place in the window.
-    fn folder_at(&self, x: f32, y: f32) -> Option<PathBuf> {
+    /// What files would go into at a place in the window.
+    fn aim_at(&self, x: f32, y: f32) -> Option<Aim> {
         let place = match self.island(x, y)? {
+            (Isle::Side, _) => {
+                let (r, row) = self.row_at(x, y)?;
+                let y = self.panel(Isle::Side).inside(x, y).1;
+                let into = |t: &Thing| t.dir.then(|| Aim::Folder(t.path.clone()));
+                return match row {
+                    Row::Pins => Some(Aim::Pin(0)),
+                    // Between two pins is a place for another one.
+                    Row::Pin(n) if y < r.y + 9.0 => Some(Aim::Pin(n)),
+                    Row::Pin(n) if y > r.bottom() - 9.0 => Some(Aim::Pin(n + 1)),
+                    Row::Pin(n) => into(self.st.pins().get(n)?).or(Some(Aim::Pin(n + 1))),
+                    Row::Spaces => Some(Aim::NewSpace),
+                    Row::Space(n) => Some(Aim::Space(self.st.shelf.spaces.get(n)?.name.clone())),
+                    Row::Kept(n, m) => {
+                        let s = self.st.shelf.spaces.get(n)?;
+                        into(s.items.get(m)?).or(Some(Aim::Space(s.name.clone())))
+                    }
+                    Row::Drive(n) => Some(Aim::Folder(self.st.drives.get(n)?.path.clone())),
+                };
+            }
             (Isle::Files, None) => match self.file_at(x, y).and_then(|i| self.st.tab().item(i)) {
-                Some(e) if e.dir => return Some(e.path.clone()),
+                Some(e) if e.dir => return Some(Aim::Folder(e.path.clone())),
                 _ => self.st.tab().place.clone(),
             },
             (i, Some(n)) => match &self.panel(i).spots[n].act {
@@ -1309,19 +1589,32 @@ impl App {
             },
             _ => return None,
         };
-        place.folder().map(PathBuf::from)
+        match place {
+            Place::Folder(p) => Some(Aim::Folder(p)),
+            Place::Space(n) => Some(Aim::Space(n)),
+            _ => None,
+        }
     }
     /// Returns what letting go here would do.
     pub fn drag_over(&mut self, x: i32, y: i32, wish: Wish) -> Option<How> {
         let (x, y) = self.units(x, y);
-        let to = self.folder_at(x, y);
+        let to = self.aim_at(x, y);
         let tab = self.island(x, y).and_then(|(i, n)| match self.panel(i).spots[n?].act {
             Act::Tab(t) | Act::CloseTab(t) => Some(t),
             _ => None,
         });
+        let shelf = &self.st.shelf;
         let h = self.held.as_mut()?;
         h.at = (x, y);
-        let aim = to.and_then(|t| how(&h.files, &t, wish, h.loose).map(|how| (t, how)));
+        let aim = to.and_then(|t| {
+            let how = match &t {
+                Aim::Folder(p) => how(&h.files, p, wish, h.loose)?,
+                // All of it is in there already.
+                Aim::Space(n) if shelf.space(n).is_some_and(|s| h.files.iter().all(|f| s.items.iter().any(|i| ops::same(&i.path, f)))) => return None,
+                _ => How::Keep,
+            };
+            Some((t, how))
+        });
         if h.tab.map(|t| t.0) != tab {
             h.tab = tab.map(|t| (t, Instant::now()));
         }
@@ -1331,7 +1624,15 @@ impl App {
             let what = count(h.files.len(), "item", "items");
             // Until it is let go.
             const EVER: Duration = Duration::from_secs(86400);
-            self.st.note = aim.as_ref().map(|(to, how)| (format!("{} {what} to {}", if *how == How::Move { "Move" } else { "Copy" }, Place::Folder(to.clone()).title()), false));
+            self.st.note = aim.as_ref().map(|(to, how)| {
+                let text = match to {
+                    Aim::Folder(p) => format!("{} {what} to {}", if *how == How::Move { "Move" } else { "Copy" }, self.st.called(p)),
+                    Aim::Pin(_) => format!("Pin {what} here"),
+                    Aim::Space(n) => format!("Add {what} to {n}"),
+                    Aim::NewSpace => format!("Start a workspace with {what}"),
+                };
+                (text, false)
+            });
             self.note_end = Instant::now() + EVER;
             self.lay_note();
         }
@@ -1343,6 +1644,13 @@ impl App {
     fn light(&mut self) {
         let Some(h) = &self.held else { return };
         let ((x, y), good) = (h.at, h.aim.is_some());
+        if let Some((Aim::Pin(n), _)) = &h.aim {
+            let y = self.rows.iter().find(|r| r.1 == Row::Pins).map_or(0.0, |r| r.0.bottom()) + *n as f32 * PIN_ROW;
+            let r = rect(16.0, y - 1.0, self.panel(Isle::Side).at.w - 32.0, 2.5);
+            let _ = self.insert.go(r.scale(self.k), 1.2 * self.k, quick(self.st.motion.follow()), self.st.motion.content_out());
+            return self.point_at(-1e4, -1e4);
+        }
+        let _ = self.insert.hide(self.st.motion.content_out());
         let file = good && self.file_at(x, y).and_then(|i| self.st.tab().item(i)).is_none_or(|e| e.dir);
         let was = self.st.hover;
         let on_files = matches!(self.island(x, y), Some((Isle::Files, None)));
@@ -1365,6 +1673,14 @@ impl App {
         if let Some((t, _)) = h.tab.filter(|(t, since)| *t != self.st.now && now - *since >= TAB_WAIT) {
             self.act(Act::Tab(t));
         }
+        let side = self.panel(Isle::Side);
+        if side.at.contains(x, y) && side.glass.visible() {
+            let by = (y - side.at.bottom() + EDGE).max(0.0) + (y - side.at.y - EDGE).min(0.0);
+            if by != 0.0 && side.room() > 0.0 {
+                self.pan(Isle::Side, side.scroll.target() + by * 0.4, None);
+                self.light();
+            }
+        }
         let v = self.view();
         if v.contains(x, y) {
             let by = (y - v.bottom() + EDGE).max(0.0) + (y - v.y - EDGE).min(0.0);
@@ -1382,6 +1698,7 @@ impl App {
         }
         self.st.note = None;
         self.lay_note();
+        let _ = self.insert.hide(self.st.motion.content_out());
         self.point_at(-1e4, -1e4);
         let _ = self.files.hover.color(&self.gfx, self.st.pal.glow);
     }
@@ -1389,10 +1706,15 @@ impl App {
         let what = self.held.as_mut().and_then(|h| Some((std::mem::take(&mut h.files), h.aim.take()?)));
         self.drag_end();
         if let Some((from, (to, how))) = what {
-            self.start(match how {
-                How::Copy => Job::Copy { from, to },
-                How::Move => Job::Move { from, to, clip: 0 },
-            });
+            match (to, how) {
+                (Aim::Folder(to), How::Move) => self.start(Job::Move { from, to, clip: 0 }),
+                (Aim::Folder(to), _) => self.start(Job::Copy { from, to }),
+                (to, _) => {
+                    self.keep_things(from, to);
+                    // Nothing is copied, so nobody has to wait.
+                    self.cmds.push(Cmd::LetGo);
+                }
+            }
         }
     }
     pub fn idle(&self) -> bool {
@@ -1405,8 +1727,18 @@ impl App {
         let (x, y) = self.units(x, y);
         self.close_menu();
         self.leave_typing();
-        if !matches!(self.island(x, y), Some((Isle::Files, None))) || !self.view().contains(x, y) {
-            return;
+        self.hide_tip();
+        self.menu_at = (x, y);
+        match self.island(x, y) {
+            Some((Isle::Side, _)) => return self.side_menu(x, y),
+            Some((Isle::Tabs, Some(n))) => {
+                if let Act::Tab(t) | Act::CloseTab(t) = self.panel(Isle::Tabs).spots[n].act {
+                    self.tab_menu(t, x, y);
+                }
+                return;
+            }
+            Some((Isle::Files, None)) if self.view().contains(x, y) => {}
+            _ => return,
         }
         if self.st.page().is_some() {
             return self.page_menu(x, y);
@@ -1422,6 +1754,17 @@ impl App {
                 if sel.iter().all(|e| e.dir) {
                     v.push(item(g::TAB, "Open in new tab", "Ctrl Enter", Act::OpenInTab));
                 }
+                if self.st.tab().place.space().is_some() {
+                    v.push(item(g::REVEAL, "Show in its folder", "", Act::Show(sel[0].path.clone())));
+                }
+                v.push(line());
+                if let [e] = sel[..] {
+                    v.push(self.pin_item(&e.path));
+                }
+                v.push(item(g::SPACE, "Add to a workspace", "", Act::SpaceMenu));
+                if self.st.tab().place.space().is_some() {
+                    v.push(item(g::LESS, "Take out of this workspace", "Del", Act::TakeOut));
+                }
                 v.push(line());
                 let loose = sel.iter().all(|e| self.st.loose(e));
                 if loose {
@@ -1432,7 +1775,8 @@ impl App {
                     if sel.len() == 1 {
                         v.push(item(g::RENAME, "Rename", "F2", Act::Rename));
                     }
-                    v.extend([item(g::DELETE, "Delete", "Del", Act::Delete), line()]);
+                    let key = if self.st.tab().place.space().is_some() { "" } else { "Del" };
+                    v.extend([item(g::DELETE, "Delete", key, Act::Delete), line()]);
                 }
                 v.extend([item(g::REVEAL, "Show in Windows Explorer", "", Act::Reveal), item(g::INFO, "Properties", "Alt Enter", Act::Properties)]);
                 v
@@ -1450,6 +1794,10 @@ impl App {
                     if clipboard::has_files() {
                         v.push(item(g::PASTE, "Paste", "Ctrl V", Act::Paste));
                     }
+                }
+                if let Some(p) = self.st.tab().place.folder() {
+                    v.push(self.pin_item(p));
+                    v.push(item(g::SPACE, "Add to a workspace", "", Act::SpaceMenu));
                 }
                 if let Some(u) = self.undo.last() {
                     v.push(item(g::UNDO, u.name(), "Ctrl Z", Act::Undo));
@@ -1478,7 +1826,7 @@ impl App {
         let px = rect((r.x * self.k).round(), (r.y * self.k).round(), (r.w * self.k).round(), (r.h * self.k).round());
         let _ = panel.glass.move_to(Shape { rect: px, radius: 15.0 * self.k }, None);
         let _ = panel.glass.pop_in((x * self.k, y * self.k), self.st.motion.popover());
-        self.menu = Some(Menu { panel, items });
+        self.menu = Some(Menu { panel, items, at: None });
         self.dirty.insert(Isle::Menu);
     }
     fn close_menu(&mut self) {
@@ -1500,6 +1848,12 @@ impl App {
     fn chosen(&mut self) {
         self.redo = true;
         self.dirty.extend([Isle::Details, Isle::Pill]);
+        self.want_peek();
+        // Not all the time while a frame is drawn around things.
+        if !matches!(self.down, Some(Down::Band(..))) {
+            self.pan(Isle::Details, 0.0, None);
+            self.fade_details();
+        }
         self.lay_pill(false);
         self.place_bar(quick(self.st.motion.follow()));
     }
@@ -1522,6 +1876,7 @@ impl App {
             Act::Tab(i) => {
                 if i != self.st.now && i < self.st.tabs.len() {
                     self.remember_scroll();
+                    self.way = if i > self.st.now { 1.0 } else { -1.0 };
                     self.st.now = i;
                     self.arrived();
                 }
@@ -1571,12 +1926,14 @@ impl App {
             Act::Grid(on) => {
                 self.st.kept.grid = on;
                 self.arrange();
+                let _ = fade(&self.files.scroller, Some(0.0), 1.0, self.st.motion.content_in(), Duration::ZERO);
                 if let Some(f) = self.st.tab().focus {
                     self.reveal(f, None);
                 }
             }
             Act::Details => {
                 self.st.kept.details = !self.st.kept.details;
+                self.want_peek();
                 self.dirty.insert(Isle::Files);
                 self.relay = true;
             }
@@ -1585,6 +1942,9 @@ impl App {
                 self.arrange();
             }
             Act::Open => {
+                if self.st.tab().selected().iter().any(|e| e.gone) {
+                    return self.say("That is not there any more, or its drive is not".into(), false);
+                }
                 let sel: Vec<(bool, PathBuf)> = self.st.tab().selected().iter().map(|e| (e.dir, e.path.clone())).collect();
                 match &sel[..] {
                     [(true, p)] => return self.go(Place::Folder(p.clone())),
@@ -1620,6 +1980,12 @@ impl App {
                 }
             }
             Act::Paste => {
+                if let Some(n) = self.st.tab().place.space().map(String::from) {
+                    if let Some((from, _)) = clipboard::files(0) {
+                        self.keep_things(from.into_iter().map(PathBuf::from).collect(), Aim::Space(n));
+                    }
+                    return;
+                }
                 let Some(to) = self.st.tab().place.folder().map(PathBuf::from) else { return };
                 if let Some((from, cut)) = clipboard::files(0) {
                     let from = from.into_iter().map(PathBuf::from).collect();
@@ -1645,8 +2011,13 @@ impl App {
             Act::Undo => {
                 self.st.note = None;
                 self.lay_note();
-                if let Some(u) = self.undo.pop() {
-                    self.start(Job::Undo(u));
+                match self.undo.pop() {
+                    Some(Step::Files(u)) => self.start(Job::Undo(u)),
+                    Some(Step::Shelf(was)) => {
+                        self.change_shelf(|s, _| *s = was);
+                        self.say("Undone".into(), false);
+                    }
+                    None => {}
                 }
             }
             Act::CopyPath => {
@@ -1676,6 +2047,7 @@ impl App {
                 self.tab_mut().sel.clear();
                 self.chosen();
             }
+            a => self.act_side(a),
         }
     }
 
@@ -1690,7 +2062,9 @@ impl App {
         let sel = self.st.tab().selected();
         let all = sel.iter().all(|e| self.st.loose(e));
         let any = !sel.is_empty();
-        if !all {
+        if sel.iter().any(|e| e.gone) {
+            self.say("That is not there any more, or its drive is not".into(), false);
+        } else if !all {
             self.say("Windows needs this folder where it is".into(), false);
         }
         all && any
@@ -1720,7 +2094,10 @@ impl App {
             if self.undo.len() == MOST {
                 self.undo.remove(0);
             }
-            self.undo.push(u);
+            self.undo.push(Step::Files(u));
+        }
+        if self.st.shelf.clone().follow(&o.moves) {
+            self.change_shelf(|s, _| _ = s.follow(&o.moves));
         }
         if !o.text.is_empty() {
             self.say(o.text, undoable);
@@ -1791,14 +2168,14 @@ impl App {
             let _ = self.caret.visual.SetIsVisible(false);
             self.place_caret();
             self.dirty.insert(isle_of(f));
-            if self.naming.take().is_some() {
+            if self.naming.take().is_some() | self.naming_space.take().is_some() {
                 self.lay_name();
             }
         }
     }
     /// Something else is clicked. A new name counts then; other text does not.
     fn leave_typing(&mut self) {
-        if self.naming.is_some() {
+        if self.is_naming() {
             self.commit();
         } else {
             self.stop_typing();
@@ -1840,8 +2217,11 @@ impl App {
             }
             return;
         }
-        let naming = self.naming.clone();
+        let (naming, space) = (self.naming.clone(), self.naming_space.clone());
         self.stop_typing();
+        if let Some(old) = space {
+            return self.name_space(&old, t.text.trim());
+        }
         if let Some(path) = naming {
             // Windows drops these at the end of a name anyway.
             let mut name = t.text.trim().trim_end_matches(['.', ' ']).to_string();
@@ -1876,11 +2256,9 @@ impl App {
 
     /// Returns whether the key was for us.
     pub fn key(&mut self, k: VIRTUAL_KEY, m: Mods) -> bool {
-        if self.menu.is_some() {
-            self.close_menu();
-            if k == VK_ESCAPE {
-                return true;
-            }
+        self.hide_tip();
+        if self.menu.is_some() && self.key_menu(k) {
+            return true;
         }
         let letter = |c: char| k.0 == c as u16;
         // What works everywhere.
@@ -1896,10 +2274,15 @@ impl App {
                 let n = self.st.tabs.len();
                 return self.did(Act::Tab((self.st.now + if m.shift { n - 1 } else { 1 }) % n));
             }
+            VK_APPS => return self.menu_by_key(),
+            VK_F10 if m.shift => return self.menu_by_key(),
+            _ if m.alt && !m.ctrl && letter('P') => return self.did(Act::Details),
             _ if m.alt && !m.ctrl => return letter('D') && self.did(Act::Edit(Field::Address)),
             _ if m.ctrl && !m.alt => {
                 let act = match k.0 as u8 as char {
+                    'T' if m.shift => Some(Act::Reopen),
                     'T' => Some(Act::NewTab),
+                    'B' if !self.st.writing() => Some(Act::Side),
                     'W' => Some(Act::CloseTab(self.st.now)),
                     'L' => Some(Act::Edit(Field::Address)),
                     'H' => Some(Act::Hidden),
@@ -1955,9 +2338,14 @@ impl App {
                 self.chosen();
                 return true;
             }
-            VK_F2 => return self.did(Act::Rename),
+            VK_F2 => {
+                let space = self.st.tab().place.space().filter(|_| self.st.tab().sel.is_empty()).map(String::from);
+                return self.did(space.map_or(Act::Rename, Act::NameSpace));
+            }
             // For good is not offered, so this does nothing instead of something else.
             VK_DELETE if m.shift => return true,
+            // Out of a workspace, not off the disk.
+            VK_DELETE if self.st.tab().place.space().is_some() => return self.did(Act::TakeOut),
             VK_DELETE => return self.did(Act::Delete),
             _ if m.ctrl && letter('X') => return self.did(Act::Cut),
             _ if m.ctrl && letter('V') => return self.did(Act::Paste),
@@ -2029,7 +2417,7 @@ impl App {
         true
     }
     fn put(&mut self, s: &str) {
-        let s = if self.naming.is_some() { ops::clean_name(s) } else { s.to_string() };
+        let s = if self.is_naming() { ops::clean_name(s) } else { s.to_string() };
         if !s.is_empty() {
             self.edit(|t| t.insert(&s));
         }
@@ -2076,6 +2464,12 @@ impl App {
             self.save_all();
         } else {
             self.forget_cut();
+            // Another window may have changed them.
+            let shelf = store::load(&shelf_file());
+            if shelf != self.st.shelf {
+                self.st.shelf = shelf;
+                self.shelf_changed();
+            }
         }
         if self.st.edit.is_some() {
             let _ = self.caret.visual.SetIsVisible(on);
@@ -2288,7 +2682,11 @@ impl App {
         match on {
             On::Task(i) => self.write(|p| p.note.tick(i)),
             // In the line being written, a click is about the letters.
-            On::Link(to, at) if read || at.line != line || m.ctrl => self.follow(to, m.ctrl),
+            On::Link(to, at) if read || at.line != line || m.ctrl => {
+                if let Some(here) = self.st.tab().place.note().map(PathBuf::from) {
+                    self.follow(to, here, m.ctrl);
+                }
+            }
             On::Text(p) | On::Link(_, p) => {
                 self.write(|page| {
                     page.free();
@@ -2306,8 +2704,10 @@ impl App {
             }
         }
     }
-    fn follow(&mut self, to: To, tab: bool) {
-        let Some(here) = self.st.tab().place.note().map(PathBuf::from) else { return };
+    fn follow(&mut self, to: To, here: PathBuf, tab: bool) {
+        if self.st.vault.root != vault::root(&here) {
+            return self.say("Still looking at the notes around this one".into(), false);
+        }
         let dir = here.parent().unwrap_or(&here).to_path_buf();
         let path = match to {
             // Only what a browser opens; other addresses may start programs.
@@ -2376,6 +2776,7 @@ impl App {
             v.extend([item(g::LINK, "Link to a note", "Ctrl K", Act::NoteLink), item(g::TASK, "Task", "Ctrl Enter", Act::Task), line()]);
         }
         v.extend([
+            item(g::SPACE, "Add to a workspace", "", Act::SpaceMenu),
             item(g::RENAME, "Rename", "F2", Act::Rename),
             item(g::OPEN, "Open with another program", "", Act::Open),
             item(g::LINK, "Copy as path", "Ctrl Shift C", Act::CopyPath),
@@ -2524,7 +2925,7 @@ fn isle_of(f: Field) -> Isle {
 }
 /// Glass over other glass.
 fn floats(i: Isle) -> bool {
-    matches!(i, Isle::Pill | Isle::Note | Isle::Name)
+    matches!(i, Isle::Pill | Isle::Note | Isle::Name | Isle::Tip)
 }
 /// The bar that says how far one has scrolled, in the coordinates of the view.
 fn bar_rect(w: f32, h: f32, limit: f32, at: f32) -> Rect {

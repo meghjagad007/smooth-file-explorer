@@ -72,6 +72,8 @@ pub struct Outcome {
     pub undo: Option<Undo>,
     /// A new folder wants a name.
     pub name_it: bool,
+    /// Where things were, and where they are now.
+    pub moves: Vec<(PathBuf, PathBuf)>,
 }
 
 /// What Windows says it did with one thing.
@@ -263,8 +265,9 @@ fn copy(desk: Desk, from: &[PathBuf], to: &Path, cut: bool) -> Outcome {
     });
     let (pairs, n) = moved(&done, &from, &before);
     let made = pairs.iter().map(|p| p.1.clone()).collect();
+    let moves = if cut { pairs.clone() } else { vec![] };
     let undo = if cut { some(pairs.into_iter().map(|(was, now)| (now, was)).collect(), Undo::Back) } else { some(pairs.into_iter().map(|p| p.1).collect(), Undo::Recycle) };
-    Outcome { text: said(if cut { "Moved" } else { "Copied" }, n, from.len(), &done.trouble, ""), dir: Some(to.into()), made, undo, name_it: false }
+    Outcome { text: said(if cut { "Moved" } else { "Copied" }, n, from.len(), &done.trouble, ""), dir: Some(to.into()), made, undo, name_it: false, moves }
 }
 
 fn rename(desk: Desk, path: &Path, name: &str) -> Outcome {
@@ -272,17 +275,18 @@ fn rename(desk: Desk, path: &Path, name: &str) -> Outcome {
     let done = desk.perform(FILEOPERATION_FLAGS(0), |op| unsafe { op.RenameItem(&item(path)?, &HSTRING::from(name), None) });
     let (mut pairs, n) = moved(&done, &[path.into()], &HashSet::new());
     let made = pairs.iter().map(|p| p.1.clone()).collect();
+    let moves = pairs.clone();
     // Only capitals changed, or the name was free.
     pairs.retain(|(was, now)| same(was, now) || !before.contains(&low(now)));
     let undo = some(pairs.into_iter().map(|(was, now)| (now, was)).collect(), Undo::Back);
-    Outcome { text: said("Renamed", n, 1, &done.trouble, ""), dir: path.parent().map(PathBuf::from), made, undo, name_it: false }
+    Outcome { text: said("Renamed", n, 1, &done.trouble, ""), dir: path.parent().map(PathBuf::from), made, undo, name_it: false, moves }
 }
 
 fn new_folder(desk: Desk, dir: &Path) -> Outcome {
     let done = desk.perform(FOF_RENAMEONCOLLISION, |op| unsafe { op.NewItem(&item(dir)?, FILE_ATTRIBUTE_DIRECTORY.0, w!("New folder"), None, None) });
     let made: Vec<PathBuf> = done.did.iter().filter(|d| d.result.is_ok()).filter_map(|d| d.to.clone()).collect();
     let text = if made.is_empty() { said("", 0, 1, &done.trouble, "") } else { String::new() };
-    Outcome { text, dir: Some(dir.into()), name_it: !made.is_empty(), undo: some(made.clone(), Undo::Recycle), made }
+    Outcome { text, dir: Some(dir.into()), name_it: !made.is_empty(), undo: some(made.clone(), Undo::Recycle), made, moves: vec![] }
 }
 
 fn delete(desk: Desk, paths: &[PathBuf]) -> Outcome {
@@ -351,7 +355,8 @@ fn undo(desk: Desk, u: &Undo) -> Outcome {
                 Ok(())
             });
             let back: Vec<PathBuf> = v.iter().filter(|w| w.1.exists()).map(|w| w.1.clone()).collect();
-            put_back(back, v.len(), done.trouble)
+            let moves = v.iter().filter(|w| w.1.exists()).cloned().collect();
+            Outcome { moves, ..put_back(back, v.len(), done.trouble) }
         }
         Undo::Restore(v) => {
             let trouble = restore(desk, v).err().map(|e| e.message());

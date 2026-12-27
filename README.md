@@ -16,16 +16,20 @@ I liked [Smooth](https://github.com/fursonek/smooth) and wanted a file explorer 
 | 5 | **Default explorer**: the File Explorer icon, Smooth's search, Win+E and other programs open here | ✅ Done |
 | 6 | **Markdown editor**: live formatting, tasks, pictures, autosave | ✅ Done |
 | 7 | **Linked notes**: `[[links]]`, backlinks, outline | ✅ Done |
-| 8 | **Search**: whole folders, Ctrl+P to jump to any file | 🔨 Next |
-| 9 | **Previews**: images, text, code, PDF, video in the details pane | ⬜ Planned |
-| 10 | **Tags and graph** of all notes | ⬜ Planned |
-| 11 | **The rest of Explorer**: ZIP, open with, network drives, Recycle Bin view | ⬜ Planned |
+| 8 | **Workspaces and pins**: keep files and folders from anywhere together at the side | ✅ Done |
+| 9 | **Read a note with one click**: it shows in the details, tasks can be ticked there | ✅ Done |
+| 10 | **Search**: whole folders, Ctrl+P to jump to any file | 🔨 Next |
+| 11 | **Previews**: images, text, code, PDF, video in the details pane | ⬜ Planned |
+| 12 | **Tags and graph** of all notes | ⬜ Planned |
+| 13 | **The rest of Explorer**: ZIP, open with, network drives, Recycle Bin view | ⬜ Planned |
 
 Every detail, including what is still missing in the finished parts: [FEATURES.md](docs/explorer/FEATURES.md).
 
 ## Pictures
 
 <p align="center"><img src="docs/explorer/files.webp" width="100%" alt="Files: thumbnails, details and what can be done with a selection"></p>
+
+<p align="center"><img src="docs/explorer/spaces.webp" width="100%" alt="A workspace: files from several places together, and a note read in the details"></p>
 
 <p align="center"><img src="docs/explorer/notes.webp" width="100%" alt="A note: live formatting, tasks, pictures, links and what links back"></p>
 

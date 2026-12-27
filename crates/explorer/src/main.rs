@@ -9,6 +9,7 @@ mod model;
 mod note;
 mod ops;
 mod page;
+mod shelf;
 mod system;
 mod vault;
 mod view;

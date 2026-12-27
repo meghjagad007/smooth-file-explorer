@@ -19,6 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub enum How {
     Copy,
     Move,
+    /// Only remembered: pinned, or gathered in a workspace.
+    Keep,
 }
 /// What the keys and the other program say about it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -81,8 +83,9 @@ fn files(d: &IDataObject) -> Vec<PathBuf> {
         v.into_iter().map(PathBuf::from).collect()
     }
 }
-fn shown(h: Option<How>) -> DROPEFFECT {
+fn shown(h: Option<How>, allowed: DROPEFFECT) -> DROPEFFECT {
     match h {
+        Some(How::Keep) => [DROPEFFECT_LINK, DROPEFFECT_COPY, DROPEFFECT_MOVE].into_iter().find(|e| allowed.contains(*e)).unwrap_or(DROPEFFECT_NONE),
         Some(How::Copy) => DROPEFFECT_COPY,
         Some(How::Move) => DROPEFFECT_MOVE,
         None => DROPEFFECT_NONE,
@@ -99,7 +102,7 @@ impl Target {
         if self.good.get() {
             then(hwnd(self.win), |a| how = a.drag_over(at.x, at.y, wish));
         }
-        shown(how)
+        shown(how, a)
     }
 }
 impl IDropTarget_Impl for Target_Impl {

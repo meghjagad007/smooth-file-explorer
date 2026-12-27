@@ -1,5 +1,6 @@
 //! Reading folders, pictures and drives, on threads of their own. Nothing here changes a file.
 use crate::model::{Entry, Place};
+use crate::shelf::Item;
 use smooth_platform::image::Pixels;
 use smooth_platform::util::{hwnd, id, text, thread, to_local};
 use smooth_platform::{apps, stats, wallpaper};
@@ -26,6 +27,8 @@ pub enum Msg {
     Drives(Vec<Entry>),
     Accent(Option<smooth_core::color::Color>),
     Vault(crate::vault::Vault),
+    /// The beginning of a file that is looked at from outside, and when that was written.
+    Peek(PathBuf, i64, std::result::Result<String, String>),
     /// Something in the folder with this ticket is different now.
     Changed(u64),
     /// Files were changed, or not.
@@ -111,7 +114,7 @@ fn folder(p: &Path) -> std::result::Result<Vec<Entry>, String> {
 
 fn one(name: Option<&str>, p: PathBuf, kinds: &mut HashMap<String, String>) -> Option<Entry> {
     let m = std::fs::metadata(&p).ok()?;
-    let name = name.map_or_else(|| p.file_name().unwrap_or_default().to_string_lossy().into_owned(), str::to_string);
+    let name = name.map_or_else(|| crate::model::folder_name(&p), str::to_string);
     Some(Entry { hidden: false, ..entry(name, p, &m, kinds) })
 }
 
@@ -161,7 +164,15 @@ pub fn drives() -> Vec<Entry> {
         .collect()
 }
 
-pub fn list(link: &Link, ticket: u64, place: Place) {
+/// What a workspace points to. What is not there any more, or not now, is listed all the same.
+fn gathered(items: &[Item]) -> Vec<Entry> {
+    let mut kinds = HashMap::new();
+    let gone = |i: &Item| Entry { name: crate::model::folder_name(&i.path), path: i.path.clone(), dir: i.dir, kind: "Not there".into(), gone: true, ..Default::default() };
+    items.iter().map(|i| one(None, i.path.clone(), &mut kinds).unwrap_or_else(|| gone(i))).collect()
+}
+
+/// `items` are those of a workspace.
+pub fn list(link: &Link, ticket: u64, place: Place, items: Vec<Item>) {
     let link = link.clone();
     thread("list", move || {
         link.send(Msg::Listed(
@@ -171,6 +182,7 @@ pub fn list(link: &Link, ticket: u64, place: Place) {
                 Place::Gallery => Ok(gallery()),
                 Place::Computer => Ok(drives()),
                 Place::Folder(p) => folder(&p),
+                Place::Space(_) => Ok(gathered(&items)),
                 // It is read where it is shown.
                 Place::Note(_) => Ok(vec![]),
             },
@@ -182,6 +194,15 @@ pub fn list(link: &Link, ticket: u64, place: Place) {
 pub fn vault(link: &Link, root: PathBuf) {
     let link = link.clone();
     thread("vault", move || link.send(Msg::Vault(crate::vault::Vault::read(root))));
+}
+
+/// Read the beginning of a note.
+pub fn peek(link: &Link, path: PathBuf, modified: i64) {
+    let link = link.clone();
+    thread("peek", move || {
+        let text = crate::note::Note::read(&path).map(|n| n.text());
+        link.send(Msg::Peek(path, modified, text))
+    });
 }
 
 pub fn look_up_drives(link: &Link) {

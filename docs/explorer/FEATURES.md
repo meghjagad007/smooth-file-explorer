@@ -7,9 +7,12 @@ Run it: `cargo build -p isles --profile fast`, then `target\fast\isles.exe [fold
 
 ## 1. Browse
 - [x] Resizable window: maximise, several windows, remembers size and place
-- [~] Tabs: new, close. Missing: reorder, reopen closed
+- [x] Tabs: new, close, drag to reorder, reopen closed (Ctrl+Shift+T)
 - [x] Back, forward, up, refresh; breadcrumb that turns into an editable path
-- [~] Sidebar: Home, Gallery, known folders, This PC, drives with free space. Missing: own pins, network, Recycle Bin
+- [~] Sidebar: Home, Gallery, pins, workspaces, This PC, drives with free space. Missing: network, Recycle Bin
+- [x] Pins: pin and unpin files and folders, drag to reorder; they follow what is renamed or moved here
+- [x] Workspaces: files and folders from anywhere, kept together. Nothing is moved or copied, and taking something out never deletes it
+- [x] Both sides can be made wider, narrower or hidden (Ctrl+B, Alt+P)
 - [~] Views: details, small to extra-large icons. Missing: list, tiles
 - [~] Sort, filter. Missing: groups, choosing and resizing columns, remembering per folder
 - [x] Live updates when files change on disk
@@ -18,6 +21,7 @@ Run it: `cargo build -p isles --profile fast`, then `target\fast\isles.exe [fold
 
 ## 2. Look at files
 - [~] Icons and thumbnails. Missing: OneDrive status marks
+- [x] A note selected with one click reads in the details: tick its tasks, follow its links
 - [~] Preview: whatever Windows has a thumbnail for. Missing: real previews of images, text, code, PDF, video, audio
 - [x] Details pane and Properties
 
@@ -27,7 +31,7 @@ Run it: `cargo build -p isles --profile fast`, then `target\fast\isles.exe [fold
 - [~] Delete to Recycle Bin; undo for all of these, never touching what was there before. Missing: permanent delete, redo
 - [~] Copy progress, pause, cancel, name conflicts, administrator prompts: the dialogs Windows has. Missing: our own look, and trying each of them
 - [~] Drag and drop between folders, tabs, the sidebar, the path and other programs; Ctrl copies, Shift moves. Missing: the menu of the right button, links, things that are no files yet (mail attachments)
-- [~] Right-click menu. Missing: entries other programs add
+- [~] Right-click menu, also by keyboard. Missing: entries other programs add
 - [~] Copy as path. Missing: open with, share, shortcuts, ZIP and extract
 - [ ] Map network drives, eject, format; restore and empty Recycle Bin
 
