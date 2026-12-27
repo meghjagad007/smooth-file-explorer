@@ -2,7 +2,7 @@
 
 What Windows Explorer does, in the order it gets built. Notes come after all of it.
 
-`[x]` works, `[~]` works in part (what is missing is named). Nothing here changes a file yet.
+`[x]` works, `[~]` works in part (what is missing is named). Windows itself does everything that changes a file.
 Run it: `cargo build -p smooth-explorer --profile fast`, then `target\fast\smooth-files.exe [folder]`. How it looks: [islands.png](islands.png).
 
 ## 1. Browse
@@ -23,9 +23,9 @@ Run it: `cargo build -p smooth-explorer --profile fast`, then `target\fast\smoot
 
 ## 3. Act on files
 - [~] Multi-select: Ctrl, Shift, drag a box, select all. Missing: invert
-- [ ] Cut, copy, paste, duplicate, inline rename, batch rename, new file and folder
-- [ ] Delete to Recycle Bin, permanent delete, undo and redo
-- [ ] Copy progress, pause, cancel, name conflicts, administrator prompts
+- [~] Cut, copy, paste, inline rename, new folder; duplicate by pasting into the same folder. Missing: batch rename, new file
+- [~] Delete to Recycle Bin; undo for all of these, never touching what was there before. Missing: permanent delete, redo
+- [~] Copy progress, pause, cancel, name conflicts, administrator prompts: the dialogs Windows has. Missing: our own look, and trying each of them
 - [ ] Drag and drop inside the app and with other programs
 - [~] Right-click menu. Missing: entries other programs add
 - [~] Copy as path. Missing: open with, share, shortcuts, ZIP and extract

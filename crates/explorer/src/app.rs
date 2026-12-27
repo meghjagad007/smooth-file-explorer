@@ -1,6 +1,7 @@
 //! The program behind the window: what happens, and what has to be drawn because of it.
 use crate::disk::{self, Link, Msg, Pictures, Watch};
 use crate::model::*;
+use crate::ops::{self, Job, Outcome, Undo};
 use crate::view::*;
 use smooth_compose::glass::{fade, go};
 use smooth_compose::parts::{soft_edges, Caret, Frame};
@@ -35,6 +36,8 @@ pub enum Cmd {
     Reveal(String),
     Properties(String),
     Clip(Clip),
+    /// Files to paste somewhere, and whether they are to leave where they are.
+    Files(Vec<String>, bool),
     Capture(bool),
     Cursor(bool),
 }
@@ -127,6 +130,9 @@ pub struct App {
     pub wait: Option<u32>,
     /// The pointer is over something to type in.
     pub over_text: bool,
+    /// How wide the pill is decides whether it has words.
+    pill_words: bool,
+    win: isize,
     st: State,
     gfx: Rc<Gfx>,
     link: Link,
@@ -159,6 +165,23 @@ pub struct App {
     high: u16,
     title: String,
     side_high: f32,
+    /// Where the text starts that is being typed, inside its island.
+    text_x: f32,
+    /// When `tick` is needed.
+    due: Vec<Instant>,
+    note_end: Instant,
+    undo: Vec<Undo>,
+    /// Jobs that have not ended yet.
+    busy: usize,
+    /// The window was closed, but there is work to finish.
+    closing: bool,
+    /// What gets a new name. A new folder first has to be listed.
+    naming: Option<PathBuf>,
+    name_new: Option<PathBuf>,
+    /// Bring what is selected into view once it is listed.
+    show: bool,
+    /// The clipboard as it was when files were cut.
+    cut: u32,
 }
 
 fn kept_file() -> PathBuf {
@@ -200,8 +223,8 @@ impl App {
         let plain = |s: f32| GlassStyle::new(&gfx, Backdrop::Solid, dpi, s);
         let (style, lifted) = (plain(1.0)?, plain(1.0)?);
         let mut panels = vec![];
-        for i in [Isle::Tabs, Isle::Address, Isle::Search, Isle::Buttons, Isle::Side, Isle::Details, Isle::Files, Isle::Pill] {
-            panels.push((i, Panel::new(&gfx, &root, &style, &pal, i == Isle::Pill)?));
+        for i in [Isle::Tabs, Isle::Address, Isle::Search, Isle::Buttons, Isle::Side, Isle::Details, Isle::Files, Isle::Pill, Isle::Note, Isle::Name] {
+            panels.push((i, Panel::new(&gfx, &root, &style, &pal, floats(i))?));
         }
         let host = &panels.iter().find(|p| p.0 == Isle::Files).unwrap().1;
         let (clip, scroller) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?);
@@ -237,6 +260,8 @@ impl App {
             cmds: vec![],
             wait: None,
             over_text: false,
+            pill_words: false,
+            win: util::id(win),
             st: State {
                 tabs: vec![Tab::new(place)],
                 now: 0,
@@ -248,6 +273,13 @@ impl App {
                 drives: vec![],
                 known,
                 edit: None,
+                note: None,
+                cut: HashSet::new(),
+                firm: ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "USERPROFILE", "PUBLIC", "APPDATA", "LOCALAPPDATA"]
+                    .iter()
+                    .filter_map(std::env::var_os)
+                    .map(PathBuf::from)
+                    .collect(),
                 hover: None,
                 maximised: false,
                 side_scroll: 0.0,
@@ -280,6 +312,16 @@ impl App {
             high: 0,
             title: String::new(),
             side_high: 0.0,
+            text_x: 0.0,
+            due: vec![],
+            note_end: Instant::now(),
+            undo: vec![],
+            busy: 0,
+            closing: false,
+            naming: None,
+            name_new: None,
+            show: false,
+            cut: 0,
         };
         a.look(false);
         a.load();
@@ -304,7 +346,11 @@ impl App {
         self.redo = true;
     }
     fn after(&mut self, ms: u32) {
-        self.wait = Some(self.wait.map_or(ms, |w| w.min(ms)));
+        self.due.push(Instant::now() + Duration::from_millis(ms as u64));
+        self.wake();
+    }
+    fn wake(&mut self) {
+        self.wait = self.due.iter().min().map(|t| t.saturating_duration_since(Instant::now()).as_millis() as u32 + 1);
     }
 
     /// Colours, glass and movement: the ones chosen in Smooth, which this belongs to.
@@ -346,7 +392,7 @@ impl App {
             (self.style, self.lifted) = (s, l);
         }
         for (i, p) in &self.panels {
-            let _ = p.glass.style(if *i == Isle::Pill { &self.lifted } else { &self.style }, &pal);
+            let _ = p.glass.style(if floats(*i) { &self.lifted } else { &self.style }, &pal);
             let _ = p.hover.color(&self.gfx, pal.glow);
         }
         let f = &self.files;
@@ -408,7 +454,7 @@ impl App {
     /// The current tab shows another place now.
     fn arrived(&mut self) {
         self.st.pics.borrow_mut().moved_on();
-        self.st.edit = None;
+        self.stop_typing();
         self.fresh = true;
         self.load();
         let at = self.st.tab().scroll;
@@ -483,6 +529,16 @@ impl App {
                     }
                     self.relay = true;
                     self.dirty.extend([Isle::Files, Isle::Details, Isle::Pill]);
+                    if let Some(p) = self.name_new.take() {
+                        self.start_name(p);
+                    }
+                    if std::mem::take(&mut self.show) {
+                        if let Some(f) = self.st.tab().focus {
+                            // The new number of rows counts, not the old one.
+                            self.lay();
+                            self.reveal(f, None);
+                        }
+                    }
                     if std::mem::take(&mut self.fresh) {
                         let time = self.st.motion.content_in();
                         let _ = fade(&self.files.scroller, Some(0.0), 1.0, time, Duration::ZERO);
@@ -509,6 +565,7 @@ impl App {
                     self.look(true);
                 }
                 Msg::Accent(_) => {}
+                Msg::Done(o) => self.done(o),
                 Msg::Changed(ticket) => {
                     if self.st.tab().ticket == ticket {
                         self.load();
@@ -540,6 +597,9 @@ impl App {
         let from = (on.is_some() && way.abs() > far).then(|| y - far * way.signum());
         if let Some(f) = from {
             self.files.scroll.go(now, f, None);
+        }
+        if y != self.files.scroll.target() && self.naming.is_some() {
+            self.stop_typing();
         }
         self.files.scroll.go(now, y, on);
         let _ = go(&self.files.scroller, h!("Offset.Y"), from.map(|f| -f * self.k), -y * self.k, on, Duration::ZERO);
@@ -648,18 +708,55 @@ impl App {
         let _ = self.files.scroller.Children().and_then(|c| c.RemoveAll());
         self.scroll_to(self.files.scroll.target(), None);
         self.lay_pill(true);
+        self.lay_name();
         self.placed = true;
+    }
+    /// The box for a new name lies where the old one is.
+    fn lay_name(&mut self) {
+        let v = self.view();
+        let at = self.naming.as_ref().and_then(|p| (0..self.st.tab().shown.len()).find(|&i| self.st.tab().item(i).is_some_and(|e| e.path == *p)));
+        let r = at.zip(self.st.edit.as_ref().filter(|e| e.0 == Field::Name)).map(|(i, (_, t))| {
+            let r = self.st.grid(v.w).item(i).offset(v.x, v.y - self.files.scroll.target());
+            let w = (self.gfx.shared.measure(&t.text, 14.0, 400, None).0 + 36.0).clamp(if self.st.kept.grid { r.w + 16.0 } else { 260.0 }, 460.0_f32.min(v.w - 16.0));
+            let (x, y) = if self.st.kept.grid { (r.cx() - w / 2.0, r.y + self.st.kept.icon + 8.0) } else { (r.x + 30.0, r.cy() - 18.0) };
+            rect(x.clamp(v.x + 8.0, v.right() - w - 8.0), y.min(v.bottom() - 44.0), w, 36.0)
+        });
+        let on = quick(self.st.motion.follow());
+        self.settle(Isle::Name, r, on);
+    }
+    fn lay_note(&mut self) {
+        let v = self.view();
+        let sh = self.gfx.shared.clone();
+        let above = if self.st.tab().sel.is_empty() { 14.0 } else { 14.0 + PILL_HEIGHT + 10.0 };
+        let r = self.st.note.as_ref().map(|n| {
+            let w = note_width(n, |s, size, weight| sh.measure(s, size, weight, None).0).min(v.w - 24.0);
+            rect(v.cx() - w / 2.0, v.bottom() - NOTE_HEIGHT - above, w, NOTE_HEIGHT)
+        });
+        let on = self.st.motion.panel();
+        self.settle(Isle::Note, r, on);
+        self.dirty.insert(Isle::Note);
+    }
+    /// Say something for a moment.
+    fn say(&mut self, text: String, undo: bool) {
+        const LONG: Duration = Duration::from_secs(7);
+        self.st.note = Some((text, undo));
+        self.note_end = Instant::now() + LONG;
+        self.after(LONG.as_millis() as u32);
+        self.lay_note();
     }
     /// The pill with what can be done to the selection. It floats over the files.
     fn lay_pill(&mut self, moved: bool) {
         let v = self.view();
         let sh = self.gfx.shared.clone();
         let wide = |words| pill_width(&self.st, words, |s, size, weight| sh.measure(s, size, weight, None).0);
-        let w = Some(wide(true)).filter(|w| *w < v.w - 24.0).unwrap_or_else(|| wide(false));
+        let (full, short) = (wide(true), wide(false));
+        self.pill_words = full < v.w - 24.0;
+        let w = if self.pill_words { full } else { short };
         let r = rect(v.cx() - w / 2.0, v.bottom() - PILL_HEIGHT - 14.0, w, PILL_HEIGHT);
         let on = self.st.motion.panel().filter(|_| !moved && self.panel(Isle::Pill).glass.visible());
         let want = !self.st.tab().sel.is_empty();
         self.settle(Isle::Pill, want.then_some(r), on);
+        self.lay_note();
     }
     fn settle(&mut self, i: Isle, r: Option<Rect>, on: Option<Spring>) {
         let (k, motion) = (self.k, self.st.motion);
@@ -676,10 +773,16 @@ impl App {
         let shown = p.glass.visible();
         let resized = p.at.w != r.w || p.at.h != r.h;
         p.at = r;
-        let radius = if matches!(i, Isle::Tabs | Isle::Address | Isle::Search | Isle::Buttons | Isle::Pill) { r.h / 2.0 } else { 22.0 };
+        let radius = if matches!(i, Isle::Tabs | Isle::Address | Isle::Search | Isle::Buttons | Isle::Pill | Isle::Note) {
+            r.h / 2.0
+        } else if i == Isle::Name {
+            12.0
+        } else {
+            22.0
+        };
         let _ = p.glass.move_to(Shape { rect: px, radius: radius * k }, on.filter(|_| shown));
         if !shown {
-            let low = if i == Isle::Pill { px.bottom() } else { px.cy() };
+            let low = if matches!(i, Isle::Pill | Isle::Note) { px.bottom() } else { px.cy() };
             let _ = p.glass.pop_in((px.cx(), low), motion.popover());
         }
         if !shown || resized {
@@ -690,11 +793,12 @@ impl App {
     fn paint(&mut self, i: Isle) -> Result<()> {
         let at = self.panel(i).at;
         let (mut spots, mut caret, mut high) = (vec![], None, 0.0);
-        let words = i == Isle::Pill && at.w > 480.0;
+        let words = self.pill_words;
+        let mut text_x = 0.0;
         let items = self.menu.as_ref().map(|m| &m.items[..]).unwrap_or_default();
         let h = if i == Isle::Files { self.st.head() } else { at.h };
         self.panel(i).layer.paint(at.w, h, self.k, |p| {
-            let mut b = Board { p, st: &self.st, spots: vec![], caret: None };
+            let mut b = Board { p, st: &self.st, spots: vec![], caret: None, text_x: 0.0 };
             match i {
                 Isle::Tabs => b.tabs(),
                 Isle::Address => b.address(),
@@ -704,16 +808,19 @@ impl App {
                 Isle::Files => b.head(),
                 Isle::Details => b.details(),
                 Isle::Pill => b.pill(words),
+                Isle::Note => b.note(),
+                Isle::Name => b.name(),
                 Isle::Menu => b.menu(items),
             }
-            (spots, caret) = (b.spots, b.caret);
+            (spots, caret, text_x) = (b.spots, b.caret, b.text_x);
         })?;
         self.st.pics.borrow_mut().missed.clear();
         self.panel_mut(i).spots = spots;
         if i == Isle::Side {
             self.side_high = high;
         }
-        if matches!((i, &self.st.edit), (Isle::Address, Some((Field::Address, _))) | (Isle::Search, Some((Field::Search, _)))) {
+        if matches!((i, &self.st.edit), (Isle::Address, Some((Field::Address, _))) | (Isle::Search, Some((Field::Search, _))) | (Isle::Name, Some((Field::Name, _)))) {
+            self.text_x = text_x;
             if let Some(c) = caret {
                 self.caret.visual.SetIsVisible(true)?;
                 self.caret.visual.SetBrush(&self.gfx.compositor.CreateColorBrushWithColor(smooth_compose::glass::ui_color(self.st.pal.accent))?)?;
@@ -733,7 +840,7 @@ impl App {
         }
         if empty {
             if all {
-                self.files.none.paint(v.w, v.h, self.k, |p| Board { p, st: &self.st, spots: vec![], caret: None }.nothing())?;
+                self.files.none.paint(v.w, v.h, self.k, |p| Board { p, st: &self.st, spots: vec![], caret: None, text_x: 0.0 }.nothing())?;
             }
             return Ok(());
         }
@@ -761,7 +868,7 @@ impl App {
                 self.files.tiles.insert(i, Strip { layer: self.gfx.layer()?, missed: HashSet::new(), stale: true });
             }
             let Some(t) = self.files.tiles.get_mut(&i).filter(|t| t.stale || t.layer.stale()) else { continue };
-            t.layer.paint(v.w, high.min((total - y).max(1.0)), self.k, |p| Board { p, st: &self.st, spots: vec![], caret: None }.items(&grid, y, y + high))?;
+            t.layer.paint(v.w, high.min((total - y).max(1.0)), self.k, |p| Board { p, st: &self.st, spots: vec![], caret: None, text_x: 0.0 }.items(&grid, y, y + high))?;
             t.missed = self.st.pics.borrow_mut().missed.drain(..).collect();
             t.stale = false;
             if t.layer.visual.Parent().is_err() {
@@ -776,6 +883,11 @@ impl App {
     /// Time went by.
     pub fn tick(&mut self) {
         let now = Instant::now();
+        self.due.retain(|t| *t > now);
+        if self.st.note.is_some() && now >= self.note_end {
+            self.st.note = None;
+            self.lay_note();
+        }
         let mut again = false;
         for (_, p) in &self.panels {
             again |= p.glass.tick(now).is_ok_and(|t| t.is_some());
@@ -790,6 +902,7 @@ impl App {
         if again || !self.leaving.is_empty() {
             self.after(100);
         }
+        self.wake();
         if let Some((x, y)) = self.mouse.filter(|_| self.down.is_none()) {
             self.point_at(x, y);
         }
@@ -918,7 +1031,7 @@ impl App {
     /// The frame of the window was pressed.
     pub fn elsewhere(&mut self) {
         self.close_menu();
-        self.stop_typing();
+        self.leave_typing();
     }
 
     pub fn press(&mut self, x: i32, y: i32, m: Mods, twice: bool) {
@@ -930,7 +1043,7 @@ impl App {
         let Some((i, spot)) = hit else { return };
         let field = spot.and_then(|n| if let Act::Edit(f) = self.panel(i).spots[n].act { Some(f) } else { None });
         if field.is_none() {
-            self.stop_typing();
+            self.leave_typing();
         }
         self.cmds.push(Cmd::Capture(true));
         if let Some(f) = field {
@@ -980,13 +1093,14 @@ impl App {
             None => {}
         }
     }
-    pub fn release(&mut self) {
+    pub fn release(&mut self, x: i32, y: i32) {
+        let at = self.units(x, y);
         let down = self.down.take();
         self.cmds.push(Cmd::Capture(false));
         match down {
             Some(Down::Spot(i, n)) => {
                 let _ = self.panel(i).hover.squeeze(0.0, self.st.motion.feedback());
-                let still = self.mouse.and_then(|(x, y)| self.island(x, y)) == Some((i, Some(n)));
+                let still = self.island(at.0, at.1) == Some((i, Some(n)));
                 if let Some(act) = self.panel(i).spots.get(n).filter(|_| still).map(|s| s.act.clone()) {
                     self.close_menu();
                     self.act(act);
@@ -1025,7 +1139,7 @@ impl App {
     pub fn context(&mut self, x: i32, y: i32) {
         let (x, y) = self.units(x, y);
         self.close_menu();
-        self.stop_typing();
+        self.leave_typing();
         if !matches!(self.island(x, y), Some((Isle::Files, None))) || !self.view().contains(x, y) {
             return;
         }
@@ -1040,7 +1154,18 @@ impl App {
                 if sel.iter().all(|e| e.dir) {
                     v.push(item(g::TAB, "Open in new tab", "Ctrl Enter", Act::OpenInTab));
                 }
-                v.extend([line(), item(g::COPY, "Copy", "Ctrl C", Act::Copy), item(g::LINK, "Copy as path", "Ctrl Shift C", Act::CopyPath), line()]);
+                v.push(line());
+                let loose = sel.iter().all(|e| self.st.loose(e));
+                if loose {
+                    v.push(item(g::CUT, "Cut", "Ctrl X", Act::Cut));
+                }
+                v.extend([item(g::COPY, "Copy", "Ctrl C", Act::Copy), item(g::LINK, "Copy as path", "Ctrl Shift C", Act::CopyPath), line()]);
+                if loose {
+                    if sel.len() == 1 {
+                        v.push(item(g::RENAME, "Rename", "F2", Act::Rename));
+                    }
+                    v.extend([item(g::DELETE, "Delete", "Del", Act::Delete), line()]);
+                }
                 v.extend([item(g::REVEAL, "Show in Windows Explorer", "", Act::Reveal), item(g::INFO, "Properties", "Alt Enter", Act::Properties)]);
                 v
             }
@@ -1050,7 +1175,20 @@ impl App {
                 }
                 let k = &self.st.kept;
                 let other = if k.grid { item(g::LIST, "Show as a list", "Ctrl Shift 6", Act::Grid(false)) } else { item(g::GRID, "Show as icons", "Ctrl Shift 2", Act::Grid(true)) };
-                let mut v = vec![item(g::REFRESH, "Refresh", "F5", Act::Refresh), other];
+                let mut v = vec![];
+                if self.st.tab().place.folder().is_some() {
+                    v.push(item(g::NEW_FOLDER, "New folder", "Ctrl Shift N", Act::NewFolder));
+                    if clipboard::has_files() {
+                        v.push(item(g::PASTE, "Paste", "Ctrl V", Act::Paste));
+                    }
+                }
+                if let Some(u) = self.undo.last() {
+                    v.push(item(g::UNDO, u.name(), "Ctrl Z", Act::Undo));
+                }
+                if !v.is_empty() {
+                    v.push(line());
+                }
+                v.extend([item(g::REFRESH, "Refresh", "F5", Act::Refresh), other]);
                 v.push(item(if k.hidden { g::CHECK } else { g::EYE }, "Show hidden files", "Ctrl H", Act::Hidden));
                 if self.st.tab().place.folder().is_some() {
                     v.extend([line(), item(g::REVEAL, "Open in Windows Explorer", "", Act::Reveal), item(g::INFO, "Properties", "Alt Enter", Act::Properties)]);
@@ -1191,7 +1329,44 @@ impl App {
             }
             Act::Copy => {
                 if !self.st.tab().sel.is_empty() {
-                    self.cmds.push(Cmd::Clip(Clip::Files(self.paths())));
+                    self.cmds.push(Cmd::Files(self.paths(), false));
+                    self.say(format!("{} ready to paste", count(self.st.tab().sel.len(), "item", "items")), false);
+                }
+            }
+            Act::Cut => {
+                if self.may_change() {
+                    self.cmds.push(Cmd::Files(self.paths(), true));
+                    self.say(format!("{} ready to move", count(self.st.tab().sel.len(), "item", "items")), false);
+                }
+            }
+            Act::Paste => {
+                let Some(to) = self.st.tab().place.folder().map(PathBuf::from) else { return };
+                if let Some((from, cut)) = clipboard::files(0) {
+                    let from = from.into_iter().map(PathBuf::from).collect();
+                    self.start(if cut { Job::Move { from, to, clip: clipboard::sequence() } } else { Job::Copy { from, to } });
+                }
+            }
+            Act::Rename => {
+                let one = self.st.tab().focus.filter(|f| self.st.tab().sel.contains(f)).and_then(|f| self.st.tab().item(f)).map(|e| e.path.clone());
+                if let Some(p) = one.filter(|_| self.may_change()) {
+                    self.start_name(p);
+                }
+            }
+            Act::Delete => {
+                if self.may_change() {
+                    self.start(Job::Delete { paths: self.paths().into_iter().map(PathBuf::from).collect() });
+                }
+            }
+            Act::NewFolder => {
+                if let Some(dir) = self.st.tab().place.folder().map(PathBuf::from) {
+                    self.start(Job::NewFolder { dir });
+                }
+            }
+            Act::Undo => {
+                self.st.note = None;
+                self.lay_note();
+                if let Some(u) = self.undo.pop() {
+                    self.start(Job::Undo(u));
                 }
             }
             Act::CopyPath => {
@@ -1215,6 +1390,90 @@ impl App {
         }
     }
 
+    // ---- changing files ----
+
+    fn start(&mut self, job: Job) {
+        self.busy += 1;
+        ops::start(&self.link, self.win, job);
+    }
+    /// Whether what is selected can go somewhere else. Says so if not.
+    fn may_change(&mut self) -> bool {
+        let sel = self.st.tab().selected();
+        let all = sel.iter().all(|e| self.st.loose(e));
+        let any = !sel.is_empty();
+        if !all {
+            self.say("Windows needs this folder where it is".into(), false);
+        }
+        all && any
+    }
+    /// What was cut is moved by now, or something else is in the clipboard.
+    fn forget_cut(&mut self) {
+        if !self.st.cut.is_empty() && clipboard::sequence() != self.cut {
+            self.st.cut.clear();
+            self.redo = true;
+        }
+    }
+    fn done(&mut self, o: Outcome) {
+        self.busy -= 1;
+        self.forget_cut();
+        if self.closing && self.busy == 0 {
+            self.cmds.push(Cmd::Quit);
+            return;
+        }
+        let undoable = o.undo.is_some();
+        if let Some(u) = o.undo {
+            const MOST: usize = 50;
+            if self.undo.len() == MOST {
+                self.undo.remove(0);
+            }
+            self.undo.push(u);
+        }
+        if !o.text.is_empty() {
+            self.say(o.text, undoable);
+        }
+        let here = self.st.tab().place.folder().zip(o.dir.as_ref()).is_some_and(|(a, b)| ops::same(a, b));
+        let t = self.tab_mut();
+        if here && !o.made.is_empty() {
+            t.sel.clear();
+            if o.name_it {
+                t.query.clear();
+                self.dirty.insert(Isle::Search);
+                self.name_new = o.made.first().cloned();
+            }
+            self.tab_mut().wanted = o.made.into_iter().collect();
+            self.show = true;
+        }
+        self.load();
+        disk::look_up_drives(&self.link);
+    }
+    /// The window is to go. Work that is under way is finished first.
+    pub fn close(&mut self) -> bool {
+        self.closing = self.busy > 0;
+        !self.closing
+    }
+    /// Files were put in the clipboard, by us.
+    pub fn clipped(&mut self, files: Vec<String>, cut: bool) {
+        self.st.cut = if cut { files.into_iter().map(PathBuf::from).collect() } else { HashSet::new() };
+        self.cut = clipboard::sequence();
+        self.redo = true;
+    }
+    fn start_name(&mut self, p: PathBuf) {
+        self.stop_typing();
+        let Some(e) = self.st.tab().all.iter().find(|e| e.path == p) else { return };
+        let mut t = TextBox::new(&e.name);
+        // What kind of file it is usually stays.
+        let stem = if e.dir { None } else { e.name.rfind('.').filter(|i| *i > 0) };
+        t.place(0, false);
+        t.place(stem.map_or(t.len(), |i| e.name[..i].chars().count()), true);
+        if let Some(i) = (0..self.st.tab().shown.len()).find(|&i| self.st.tab().item(i).is_some_and(|e| e.path == p)) {
+            self.reveal(i, None);
+        }
+        self.naming = Some(p);
+        self.st.edit = Some((Field::Name, t));
+        self.lay_name();
+        self.dirty.insert(Isle::Name);
+    }
+
     // ---- typing ----
 
     fn start_typing(&mut self, f: Field) {
@@ -1225,6 +1484,7 @@ impl App {
         let mut t = TextBox::new(&match f {
             Field::Address => self.st.tab().place.text(),
             Field::Search => self.st.tab().query.clone(),
+            Field::Name => return,
         });
         t.select_all();
         self.st.edit = Some((f, t));
@@ -1234,6 +1494,17 @@ impl App {
         if let Some((f, _)) = self.st.edit.take() {
             let _ = self.caret.visual.SetIsVisible(false);
             self.dirty.insert(isle_of(f));
+            if self.naming.take().is_some() {
+                self.lay_name();
+            }
+        }
+    }
+    /// Something else is clicked. A new name counts then; other text does not.
+    fn leave_typing(&mut self) {
+        if self.naming.is_some() {
+            self.commit();
+        } else {
+            self.stop_typing();
         }
     }
     fn edit(&mut self, change: impl FnOnce(&mut TextBox)) {
@@ -1246,14 +1517,12 @@ impl App {
             self.arrange();
             self.scroll_to(0.0, None);
         }
+        if f == Field::Name {
+            self.lay_name();
+        }
     }
     fn caret_to(&mut self, f: Field, x: f32, select: bool) {
-        let p = self.panel(isle_of(f));
-        let left = p.at.x
-            + match f {
-                Field::Search => 46.0,
-                Field::Address => p.spots.iter().find(|s| s.act == Act::Edit(Field::Address)).map_or(0.0, |s| s.r.x + 12.0),
-            };
+        let left = self.panel(isle_of(f)).at.x + self.text_x;
         let sh = self.gfx.shared.clone();
         self.edit(|t| {
             let at = sh.char_at(&t.text, 14.0, 400, x - left);
@@ -1262,7 +1531,16 @@ impl App {
     }
     fn commit(&mut self) {
         let Some((f, t)) = self.st.edit.clone() else { return };
+        let naming = self.naming.clone();
         self.stop_typing();
+        if let Some(path) = naming {
+            // Windows drops these at the end of a name anyway.
+            let name = t.text.trim().trim_end_matches(['.', ' ']).to_string();
+            if !name.is_empty() && path.file_name().is_none_or(|old| old.to_string_lossy() != name) {
+                self.start(Job::Rename { path, name });
+            }
+            return;
+        }
         if f == Field::Search {
             if self.st.tab().focus.is_none() && !self.st.tab().shown.is_empty() {
                 self.tab_mut().click(0, Mods::default());
@@ -1356,6 +1634,14 @@ impl App {
                 self.chosen();
                 return true;
             }
+            VK_F2 => return self.did(Act::Rename),
+            // For good is not offered, so this does nothing instead of something else.
+            VK_DELETE if m.shift => return true,
+            VK_DELETE => return self.did(Act::Delete),
+            _ if m.ctrl && letter('X') => return self.did(Act::Cut),
+            _ if m.ctrl && letter('V') => return self.did(Act::Paste),
+            _ if m.ctrl && letter('Z') => return self.did(Act::Undo),
+            _ if m.ctrl && m.shift && letter('N') => return self.did(Act::NewFolder),
             _ if m.ctrl && letter('C') => return self.did(if m.shift { Act::CopyPath } else { Act::Copy }),
             _ => return false,
         };
@@ -1403,7 +1689,7 @@ impl App {
                 'A' => self.edit(|t| t.select_all()),
                 'V' => {
                     if let Some(Clip::Text(s)) = clipboard::read(0) {
-                        self.edit(|t| t.insert(&s));
+                        self.put(&s);
                     }
                 }
                 c @ ('C' | 'X') => {
@@ -1421,6 +1707,12 @@ impl App {
         }
         true
     }
+    fn put(&mut self, s: &str) {
+        let s = if self.naming.is_some() { ops::clean_name(s) } else { s.to_string() };
+        if !s.is_empty() {
+            self.edit(|t| t.insert(&s));
+        }
+    }
     pub fn char(&mut self, u: u16) {
         if (0xD800..0xDC00).contains(&u) {
             self.high = u;
@@ -1433,7 +1725,7 @@ impl App {
             return;
         }
         if self.st.edit.is_some() {
-            return self.edit(|t| t.insert(c.encode_utf8(&mut [0; 4])));
+            return self.put(c.encode_utf8(&mut [0; 4]));
         }
         // Letters typed one after the other are the start of a name.
         let (text, at) = &mut self.typed;
@@ -1454,6 +1746,8 @@ impl App {
     pub fn activated(&mut self, on: bool) {
         if !on {
             self.close_menu();
+        } else {
+            self.forget_cut();
         }
         if self.st.edit.is_some() {
             let _ = self.caret.visual.SetIsVisible(on);
@@ -1465,7 +1759,12 @@ fn isle_of(f: Field) -> Isle {
     match f {
         Field::Address => Isle::Address,
         Field::Search => Isle::Search,
+        Field::Name => Isle::Name,
     }
+}
+/// Glass over other glass.
+fn floats(i: Isle) -> bool {
+    matches!(i, Isle::Pill | Isle::Note | Isle::Name)
 }
 /// The bar that says how far one has scrolled, in the coordinates of the view.
 fn bar_rect(w: f32, h: f32, limit: f32, at: f32) -> Rect {

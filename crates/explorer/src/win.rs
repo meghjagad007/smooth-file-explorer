@@ -9,6 +9,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{GetStartupInfoW, STARTF_USESHOWWINDOW, STARTUPINFOW};
 use windows::Win32::System::WinRT::*;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -57,6 +58,11 @@ fn obey(h: HWND, c: Cmd) {
             Cmd::Reveal(p) => util::reveal(&p),
             Cmd::Properties(p) => _ = SHObjectProperties(Some(h), SHOP_FILEPATH, &HSTRING::from(p), None),
             Cmd::Clip(c) => _ = clipboard::write(util::id(h), &c),
+            Cmd::Files(f, cut) => {
+                if clipboard::write_files(util::id(h), &f, cut) {
+                    then(h, |a| a.clipped(f, cut));
+                }
+            }
             Cmd::Capture(true) => _ = SetCapture(h),
             Cmd::Capture(false) => _ = ReleaseCapture(),
             Cmd::Cursor(text) => _ = LoadCursorW(None, if text { IDC_IBEAM } else { IDC_ARROW }).map(|c| SetCursor(Some(c))),
@@ -152,7 +158,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 return LRESULT(0);
             }
             WM_LBUTTONUP => {
-                then(h, |a| a.release());
+                let (x, y) = point(l);
+                then(h, |a| a.release(x, y));
                 return LRESULT(0);
             }
             WM_CAPTURECHANGED => then(h, |a| a.lost()),
@@ -224,6 +231,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 then(h, |a| a.news());
                 return LRESULT(0);
             }
+            // What is being copied or moved goes on without the window.
+            WM_CLOSE if with(|a| a.close()) == Some(false) => {
+                let _ = ShowWindow(h, SW_HIDE);
+                return LRESULT(0);
+            }
             WM_DESTROY => {
                 let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
                 let _ = GetWindowPlacement(h, &mut p);
@@ -274,11 +286,22 @@ pub fn run(at: Option<String>) -> Result<()> {
             let (x, y) = ((a.left + a.right - w) / 2, (a.top + a.bottom - t) / 2);
             RECT { left: x, top: y, right: x + w, bottom: y + t }
         });
-        let show = if kept.maximised { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL };
+        // Whoever starts this may want it to stay in the background.
+        let mut s = STARTUPINFOW::default();
+        GetStartupInfoW(&mut s);
+        let asked = SHOW_WINDOW_CMD(s.wShowWindow as i32);
+        let behind = s.dwFlags.contains(STARTF_USESHOWWINDOW) && matches!(asked, SW_SHOWNOACTIVATE | SW_SHOWMINNOACTIVE | SW_SHOWMINIMIZED);
+        let show = if behind {
+            asked
+        } else if kept.maximised {
+            SW_SHOWMAXIMIZED
+        } else {
+            SW_SHOWNORMAL
+        };
         let p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, showCmd: show.0 as u32, rcNormalPosition: r, ..Default::default() };
         SetWindowPlacement(h, &p)?;
         // The new frame counts from now on.
-        let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+        let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         then(h, |a| a.enter());
 
         let mut m = MSG::default();

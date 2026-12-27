@@ -136,18 +136,52 @@ fn read_open() -> Option<Clip> {
 
 /// Paths carried by a drag or a file copy; none if there are too many.
 pub fn dropped(d: HDROP) -> Vec<String> {
+    if unsafe { DragQueryFileW(d, u32::MAX, None) } > MOST_FILES {
+        return vec![];
+    }
+    all_dropped(d)
+}
+fn all_dropped(d: HDROP) -> Vec<String> {
     unsafe {
-        let n = DragQueryFileW(d, u32::MAX, None);
-        if n > MOST_FILES {
-            return vec![];
-        }
-        (0..n)
+        (0..DragQueryFileW(d, u32::MAX, None))
             .map(|i| {
                 let mut b = vec![0u16; DragQueryFileW(d, i, None) as usize + 1];
                 DragQueryFileW(d, i, Some(&mut b));
                 crate::util::text(&b)
             })
             .collect()
+    }
+}
+
+/// Whether there are files to paste. Quick enough to ask before every menu.
+pub fn has_files() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32) }.is_ok()
+}
+/// A number that changes with whatever is in the clipboard.
+pub fn sequence() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+/// How a program says whether files were copied or cut.
+const EFFECT: PCWSTR = w!("Preferred DropEffect");
+/// All files to paste, however many, and whether they were cut.
+pub fn files(owner: isize) -> Option<(Vec<String>, bool)> {
+    unsafe {
+        let _open = Open::new(owner)?;
+        let list = all_dropped(HDROP(GetClipboardData(CF_HDROP.0 as u32).ok()?.0));
+        let cut = bytes(RegisterClipboardFormatW(EFFECT)).is_some_and(|b| b.first().is_some_and(|e| *e as u32 & DROPEFFECT_MOVE.0 != 0));
+        (!list.is_empty()).then_some((list, cut))
+    }
+}
+pub fn write_files(owner: isize, files: &[String], cut: bool) -> bool {
+    let effect = if cut { DROPEFFECT_MOVE } else { DROPEFFECT_COPY };
+    write(owner, &Clip::Files(files.to_vec())) && Open::new(owner).is_some_and(|_open| put(unsafe { RegisterClipboardFormatW(EFFECT) }, &effect.0.to_le_bytes()))
+}
+/// Empty the clipboard, unless something else has been put in since.
+pub fn clear(sequence: u32) {
+    unsafe {
+        if let Some(_open) = Open::new(0).filter(|_| GetClipboardSequenceNumber() == sequence) {
+            let _ = EmptyClipboard();
+        }
     }
 }
 

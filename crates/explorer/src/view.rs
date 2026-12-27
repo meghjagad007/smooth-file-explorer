@@ -42,6 +42,12 @@ pub mod g {
     pub const INFO: char = '\u{E946}';
     pub const TAB: char = '\u{E8A7}';
     pub const EYE: char = '\u{E890}';
+    pub const CUT: char = '\u{E8C6}';
+    pub const PASTE: char = '\u{E77F}';
+    pub const RENAME: char = '\u{E8AC}';
+    pub const DELETE: char = '\u{E74D}';
+    pub const UNDO: char = '\u{E7A7}';
+    pub const NEW_FOLDER: char = '\u{E8F4}';
     pub const MIN: char = '\u{E921}';
     pub const MAX: char = '\u{E922}';
     pub const RESTORE: char = '\u{E923}';
@@ -58,6 +64,10 @@ pub enum Isle {
     Files,
     Details,
     Pill,
+    /// What was just done, and a way back.
+    Note,
+    /// Over the name of a file, while it gets another.
+    Name,
     Menu,
 }
 
@@ -65,6 +75,7 @@ pub enum Isle {
 pub enum Field {
     Address,
     Search,
+    Name,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -90,6 +101,12 @@ pub enum Act {
     Open,
     OpenInTab,
     Copy,
+    Cut,
+    Paste,
+    Rename,
+    Delete,
+    NewFolder,
+    Undo,
     CopyPath,
     Reveal,
     Properties,
@@ -177,6 +194,12 @@ pub struct State {
     pub drives: Vec<Entry>,
     pub known: Vec<Entry>,
     pub edit: Option<(Field, TextBox)>,
+    /// Said for a moment, and whether it can be undone.
+    pub note: Option<(String, bool)>,
+    /// Waiting to be moved somewhere else.
+    pub cut: HashSet<PathBuf>,
+    /// Folders Windows and its programs count on.
+    pub firm: Vec<PathBuf>,
     pub hover: Option<(Isle, usize)>,
     pub maximised: bool,
     pub side_scroll: f32,
@@ -194,6 +217,10 @@ impl State {
             Grid::list(w, n)
         }
     }
+    /// Whether something can be moved, renamed and deleted. Drives and the user's own main folders stay.
+    pub fn loose(&self, e: &Entry) -> bool {
+        e.space.is_none() && e.path.parent().is_some() && !self.known.iter().map(|k| &k.path).chain(&self.firm).any(|p| crate::ops::same(p, &e.path))
+    }
     /// How much of the files island is above the files.
     pub fn head(&self) -> f32 {
         if self.kept.grid {
@@ -209,6 +236,8 @@ pub struct Board<'a, 'p> {
     pub st: &'a State,
     pub spots: Vec<Spot>,
     pub caret: Option<Rect>,
+    /// Where the text being typed starts, which is outside when it is long.
+    pub text_x: f32,
 }
 
 const fn style(size: f32, weight: u16, color: Color, align: Align) -> TextStyle {
@@ -280,6 +309,7 @@ impl Board<'_, '_> {
             self.text(&t.text, rect(r.x - shift, r.y, whole, r.h), size, 400, c.text);
         }
         self.p.unclip();
+        self.text_x = r.x - shift;
         self.caret = Some(rect(r.x + at - shift, r.cy() - size * 0.65, 1.5, size * 1.3));
     }
 
@@ -496,6 +526,10 @@ impl Board<'_, '_> {
             self.p.icon(g::DOWN, rect(r.x + 60.0, r.y, 16.0, r.h), 8.0, c.dim);
             self.spot(r, 10.0, Act::SortMenu);
         }
+        if matches!(t.place, Place::Folder(_)) {
+            let r = a.cut_right(40.0).center(36.0, 34.0);
+            self.button(g::NEW_FOLDER, r, 15.0, true, Act::NewFolder);
+        }
         let title = t.place.title();
         let w = self.p.measure(&title, 18.0, 600).min(a.w - 70.0).max(0.0) + 1.0;
         self.text(&title, a.cut_left(w), 18.0, 600, c.text);
@@ -552,7 +586,7 @@ impl Board<'_, '_> {
     }
     fn tile(&self, e: &Entry, r: Rect, on: bool, focus: bool) {
         let c = self.st.pal;
-        let (icon, pale) = (self.st.kept.icon, if e.hidden { 0.5 } else { 1.0 });
+        let (icon, pale) = (self.st.kept.icon, if e.hidden || self.st.cut.contains(&e.path) { 0.5 } else { 1.0 });
         let r = r.inset(4.0, 3.0);
         self.chosen(r, 14.0, on, focus);
         let wide = (r.w - 16.0).min(icon * 1.4);
@@ -569,7 +603,7 @@ impl Board<'_, '_> {
         }
     }
     fn line(&self, e: &Entry, r: Rect, on: bool, focus: bool) {
-        let (c, pale) = (self.st.pal, if e.hidden { 0.5 } else { 1.0 });
+        let (c, pale) = (self.st.pal, if e.hidden || self.st.cut.contains(&e.path) { 0.5 } else { 1.0 });
         self.chosen(r.inset(0.0, 1.0), 10.0, on, focus);
         let cols = Columns::new(r);
         self.picture(e, rect(r.x + 10.0, r.cy() - 10.0, 20.0, 20.0), pale, 3.0);
@@ -704,7 +738,7 @@ impl Board<'_, '_> {
         self.text(&say, r, 13.0, 600, c.text);
         self.p.fill(rect(a.x, a.y + 8.0, 1.0, a.h - 16.0), 0.0, c.line);
         a.cut_left(8.0);
-        for (glyph, label, act) in PILL {
+        for (glyph, label, act) in pill_acts(self.st) {
             let w = if words { self.p.measure(label, 13.0, 400) + 44.0 } else { 40.0 };
             let r = a.cut_left(w);
             self.p.icon(glyph, rect(r.x + 8.0, r.y, 24.0, r.h), 15.0, c.text);
@@ -716,6 +750,28 @@ impl Board<'_, '_> {
         let r = a.cut_left(36.0);
         self.p.icon(g::CLOSE, r, 11.0, c.dim);
         self.spot(r, 17.0, Act::Deselect);
+    }
+
+    pub fn note(&mut self) {
+        let c = self.st.pal;
+        let Some((text, undo)) = &self.st.note else { return };
+        let mut a = self.p.area().inset(6.0, 6.0);
+        a.cut_left(14.0);
+        if *undo {
+            let r = a.cut_right(NOTE_UNDO);
+            self.p.fill(r, 16.0, c.raised);
+            self.p.icon(g::UNDO, rect(r.x + 10.0, r.y, 20.0, r.h), 13.0, c.text);
+            self.text("Undo", rect(r.x + 36.0, r.y, r.w - 36.0, r.h), 13.0, 600, c.text);
+            self.spot(r, 16.0, Act::Undo);
+        }
+        self.text(text, a, 13.0, 400, c.text);
+    }
+    pub fn name(&mut self) {
+        let Some((Field::Name, b)) = &self.st.edit else { return };
+        let a = self.p.area();
+        self.spot(a, 0.0, Act::Edit(Field::Name));
+        self.p.stroke(a.inset(1.0, 1.0), 11.0, 1.5, self.st.pal.accent);
+        self.typing(b, a.inset(12.0, 0.0), 14.0, "Name");
     }
 
     pub fn menu(&mut self, items: &[Item]) {
@@ -737,15 +793,34 @@ impl Board<'_, '_> {
 }
 
 pub const PILL_HEIGHT: f32 = 48.0;
-const PILL: [(char, &str, Act); 5] =
-    [(g::OPEN, "Open", Act::Open), (g::COPY, "Copy", Act::Copy), (g::LINK, "Copy path", Act::CopyPath), (g::REVEAL, "Explorer", Act::Reveal), (g::INFO, "Properties", Act::Properties)];
+pub const NOTE_HEIGHT: f32 = 44.0;
+const NOTE_UNDO: f32 = 84.0;
+pub fn note_width(note: &(String, bool), measure: impl Fn(&str, f32, u16) -> f32) -> f32 {
+    measure(&note.0, 13.0, 400) + 40.0 + if note.1 { NOTE_UNDO + 8.0 } else { 0.0 }
+}
+
+/// What can be done to everything that is selected.
+fn pill_acts(st: &State) -> Vec<(char, &'static str, Act)> {
+    let sel = st.tab().selected();
+    let mut v = vec![(g::OPEN, "Open", Act::Open), (g::COPY, "Copy", Act::Copy)];
+    if sel.iter().all(|e| st.loose(e)) {
+        v.push((g::CUT, "Cut", Act::Cut));
+        if sel.len() == 1 {
+            v.push((g::RENAME, "Rename", Act::Rename));
+        }
+        v.push((g::DELETE, "Delete", Act::Delete));
+    } else {
+        v.push((g::LINK, "Copy path", Act::CopyPath));
+    }
+    v
+}
 
 fn chosen_words(st: &State) -> String {
     format!("{} selected", st.tab().sel.len())
 }
 /// `measure` gives the width of a text by its size and weight.
 pub fn pill_width(st: &State, words: bool, measure: impl Fn(&str, f32, u16) -> f32) -> f32 {
-    let all: f32 = PILL.iter().map(|p| if words { measure(p.1, 13.0, 400) + 44.0 } else { 40.0 }).sum();
+    let all: f32 = pill_acts(st).iter().map(|p| if words { measure(p.1, 13.0, 400) + 44.0 } else { 40.0 }).sum();
     16.0 + 10.0 + measure(&chosen_words(st), 13.0, 600) + 12.0 + 8.0 + all + 36.0
 }
 

@@ -27,6 +27,8 @@ pub enum Msg {
     Accent(Option<smooth_core::color::Color>),
     /// Something in the folder with this ticket is different now.
     Changed(u64),
+    /// Files were changed, or not.
+    Done(crate::ops::Outcome),
 }
 
 /// How threads talk to the window.
