@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/explorer/tour.webp" width="100%" alt="A tour: a picture in the details, a new folder, the filter, the list, a note with tasks and links"></p>
+
 # Smooth Explorer
 
 A file explorer for Windows 11 made of floating glass islands, with Markdown notes on top.
@@ -11,7 +13,7 @@ I liked [Smooth](https://github.com/fursonek/smooth) and wanted a file explorer 
 | 2 | **Browse**: icons and list, sort, filter, thumbnails, live updates | ✅ Done |
 | 3 | **File actions**: copy, move, rename, new folder, Recycle Bin, undo | ✅ Done |
 | 4 | **Drag and drop**: folders, tabs, sidebar, other programs | ✅ Done |
-| 5 | **Default explorer**: folders from Smooth's search, Win+E and other programs open here | ✅ Done |
+| 5 | **Default explorer**: the File Explorer icon, Smooth's search, Win+E and other programs open here | ✅ Done |
 | 6 | **Markdown editor**: live formatting, tasks, pictures, autosave | ✅ Done |
 | 7 | **Linked notes**: `[[links]]`, backlinks, outline | ✅ Done |
 | 8 | **Search**: whole folders, Ctrl+P to jump to any file | 🔨 Next |
@@ -21,9 +23,15 @@ I liked [Smooth](https://github.com/fursonek/smooth) and wanted a file explorer 
 
 Every detail, including what is still missing in the finished parts: [FEATURES.md](docs/explorer/FEATURES.md).
 
-![The window: islands for tabs, path, search, files and details](docs/explorer/islands.png)
+## Pictures
 
-![A note: live formatting, tasks, links and what links back](docs/explorer/notes.png)
+<p align="center"><img src="docs/explorer/files.webp" width="100%" alt="Files: thumbnails, details and what can be done with a selection"></p>
+
+<p align="center"><img src="docs/explorer/notes.webp" width="100%" alt="A note: live formatting, tasks, pictures, links and what links back"></p>
+
+<p align="center"><img src="docs/explorer/light.webp" width="100%" alt="Light theme: the list and its menu"></p>
+
+The program is real; the files, drives and wallpapers are made up. The wallpapers are drawn with the silk from Smooth's [film](film).
 
 ## The plan
 

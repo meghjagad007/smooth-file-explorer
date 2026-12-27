@@ -10,7 +10,7 @@ use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Shell::*;
 
 const NAME: &str = "Smooth Explorer";
-/// Win+E, and `explorer.exe` without a folder.
+/// File Explorer itself: Win+E, its icon, and `explorer.exe` without a folder.
 const NEW_WINDOW: &str = r"CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}";
 const NOTE: &str = "SmoothExplorer.md";
 
@@ -30,9 +30,13 @@ fn values(exe: &str) -> Vec<(String, &'static str, String)> {
         v.push((format!(r"{c}\shell\open"), "", format!("Open in {NAME}")));
         v.push((format!(r"{c}\shell\open\command"), "", with.clone()));
     }
-    v.push((format!(r"{NEW_WINDOW}\shell\opennewwindow\command"), "", format!("\"{exe}\"")));
-    // Without this, Windows asks its own program first.
-    v.push((format!(r"{NEW_WINDOW}\shell\opennewwindow\command"), "DelegateExecute", String::new()));
+    // Win+E asks for the first, "File Explorer" on a taskbar or in Start for the second.
+    for verb in ["opennewwindow", "open"] {
+        let key = format!(r"{NEW_WINDOW}\shell\{verb}\command");
+        v.push((key.clone(), "", format!("\"{exe}\"")));
+        // Without this, Windows asks its own program first.
+        v.push((key, "DelegateExecute", String::new()));
+    }
     v.push((NOTE.into(), "", "Markdown note".into()));
     v.push((format!(r"{NOTE}\DefaultIcon"), "", format!("\"{exe}\",0")));
     v.push((format!(r"{NOTE}\shell\open\command"), "", with));
