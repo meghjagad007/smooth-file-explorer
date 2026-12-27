@@ -1,9 +1,12 @@
 <p align="center"><img src="docs/explorer/tour.webp" width="100%" alt="A tour: a picture in the details, a new folder, the filter, the list, a note with tasks and links"></p>
 
-# Isles
+# Smooth File Explorer
 
-A file explorer for Windows 11 made of floating glass islands, with Markdown notes on top.
-I liked [Smooth](https://github.com/fursonek/smooth) and wanted a file explorer that looks and feels like it, for daily use.
+My own version of [Smooth](https://github.com/fursonek/smooth) with a file explorer for Windows 11 in it, set up the way I like it.
+Smooth is a taskbar, launcher and Alt+Tab made of glass. I liked it so much that I wanted my files to look and feel the same, with Markdown notes on top.
+
+It is small and quick, like Smooth: one file of 2.4 MB, a window in about an eighth of a second, 30 to 70 MB of memory, and no work for the processor while nothing happens.
+Measured on my PC, from starting the program until its window shows.
 
 ## Tracker
 
@@ -20,8 +23,9 @@ I liked [Smooth](https://github.com/fursonek/smooth) and wanted a file explorer 
 | 9 | **Read a note with one click**: it shows in the details, tasks can be ticked there | ✅ Done |
 | 10 | **Search**: whole folders, Ctrl+P to jump to any file | ✅ Done |
 | 11 | **Previews**: images, text, code, PDF, video, sound in the details pane | ✅ Done |
-| 12 | **Tags and graph** of all notes | ⬜ Planned |
-| 13 | **The rest of Explorer**: ZIP, open with, network drives, Recycle Bin view | ⬜ Planned |
+| 12 | **Settings** in Smooth's own settings window: top bar as islands or a plain bar, rows, one click, start folder and more | ✅ Done |
+| 13 | **Tags and graph** of all notes | ⬜ Planned |
+| 14 | **The rest of Explorer**: ZIP, open with, network drives, Recycle Bin view | ⬜ Planned |
 
 Every detail, including what is still missing in the finished parts: [FEATURES.md](docs/explorer/FEATURES.md).
 
@@ -37,6 +41,14 @@ Every detail, including what is still missing in the finished parts: [FEATURES.m
 
 <p align="center"><img src="docs/explorer/light.webp" width="100%" alt="Light theme: the list and its menu"></p>
 
+The top can be islands, one piece of glass, or a plain bar along the window:
+
+<p align="center"><img src="docs/explorer/bars.webp" width="100%" alt="The top bar as islands, as one piece, and as a plain bar"></p>
+
+This and the rest is chosen on a page of its own in Smooth's settings window, and open windows follow at once:
+
+<p align="center"><img src="docs/explorer/settings.webp" width="80%" alt="The page of the file explorer in the settings of Smooth"></p>
+
 The program is real; the files, drives and wallpapers are made up. The wallpapers are drawn with the silk from Smooth's [film](film).
 
 ## The plan
@@ -48,19 +60,20 @@ The program is real; the files, drives and wallpapers are made up. The wallpaper
 
 ## Run it
 
-Download `isles.exe` from the [releases](https://github.com/meghjagad007/Isles/releases) and start it. It needs Windows 11.
+Download `smooth-file-explorer.exe` from the [releases](https://github.com/meghjagad007/smooth-file-explorer/releases) and start it. It needs Windows 11 and works on its own.
+The `smooth.exe` next to it is Smooth 0.6.0 with the page for the file explorer in its settings. Smooth from its own releases works too, without that page.
 It is not signed, so Windows may warn the first time; `SHA256SUMS.txt` has its checksum. What is new: [CHANGELOG.md](docs/explorer/CHANGELOG.md).
 
 To build it yourself you need [Rust](https://rustup.rs) and the Visual Studio C++ build tools.
 
 ```
-cargo build -p isles --profile fast
-target\fast\isles.exe [folder or note]
+cargo build -p smooth-file-explorer -p smooth-shell --profile fast
+target\fast\smooth-file-explorer.exe [folder or note]
 ```
 
 To open folders here from everywhere, right-click the empty space in a folder and choose **Open all folders here**.
-The same again gives them back to Windows Explorer. From a terminal: `isles.exe --default` and `--no-default`.
-This also copies the program to `%LOCALAPPDATA%\Programs\Isles` and adds it to Start.
+The same again gives them back to Windows Explorer. From a terminal: `smooth-file-explorer.exe --default` and `--no-default`.
+This also copies the program to `%LOCALAPPDATA%\Programs\Smooth File Explorer` and adds it to Start.
 To remove it, switch that off, then delete that folder and the Start entry. Pins and settings are in `%LOCALAPPDATA%\Smooth`.
 It is set for your user only. Open and save dialogs, programs that start `explorer.exe` with a folder or "Show in folder", the Recycle Bin and the Control Panel stay with Windows.
 
@@ -69,10 +82,10 @@ It is set for your user only. Open and save dialogs, programs that start `explor
 This is a changed version of **[Smooth](https://github.com/fursonek/smooth)** by [fursonek](https://github.com/fursonek)
 and [its contributors](https://github.com/fursonek/smooth/graphs/contributors), taken at version 0.6.0 in December 2026.
 The glass, the movement, the drawing and the Windows groundwork are theirs, and their whole history is kept here.
-What I added is the explorer in [`crates/explorer`](crates/explorer), with small additions in `crates/compose` and `crates/platform`.
+What I added is the explorer in [`crates/explorer`](crates/explorer), its page in Smooth's settings, and small additions in `crates/compose`, `crates/core` and `crates/platform`.
 Smooth's own introduction is in [SMOOTH.md](SMOOTH.md). If you like the look, get Smooth and star it.
 
-This project is not affiliated with Smooth. Please do not take problems with it to them.
+This is a personal version and not affiliated with Smooth or Microsoft. Please do not take problems with it to them.
 
 ## License
 
