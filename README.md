@@ -43,7 +43,7 @@ target\fast\smooth-files.exe [folder or note]
 
 To open folders here from everywhere, right-click the empty space in a folder and choose **Open all folders here**.
 The same again gives them back to Windows Explorer. From a terminal: `smooth-files.exe --default` and `--no-default`.
-It is set for your user only. Open and save dialogs, "Show in folder" of some programs, the Recycle Bin and the Control Panel stay with Windows.
+It is set for your user only. Open and save dialogs, programs that start `explorer.exe` with a folder or "Show in folder", the Recycle Bin and the Control Panel stay with Windows.
 
 ## Credit
 
