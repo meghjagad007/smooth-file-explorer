@@ -1,5 +1,5 @@
 [package]
-name = "smooth-explorer"
+name = "isles"
 description = "A file explorer made of glass islands"
 version.workspace = true
 edition.workspace = true
@@ -8,7 +8,7 @@ authors.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "smooth-files"
+name = "isles"
 path = "src/main.rs"
 
 [dependencies]

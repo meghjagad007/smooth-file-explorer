@@ -574,7 +574,7 @@ mod tests {
     }
     #[test]
     fn saving_never_loses_anything() {
-        let d = std::env::temp_dir().join(format!("smooth-explorer-note-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("isles-note-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let p = d.join("a.md");
         assert!(Note::read(&p).is_err());

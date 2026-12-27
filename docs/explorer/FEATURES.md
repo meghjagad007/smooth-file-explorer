@@ -1,9 +1,9 @@
-# Smooth Explorer: features
+# Isles: features
 
 What Windows Explorer does, and notes.
 
 `[x]` works, `[~]` works in part (what is missing is named). Windows itself does everything that changes a file.
-Run it: `cargo build -p smooth-explorer --profile fast`, then `target\fast\smooth-files.exe [folder]`. How it looks: [tour.webp](tour.webp).
+Run it: `cargo build -p isles --profile fast`, then `target\fast\isles.exe [folder]`. How it looks: [tour.webp](tour.webp).
 
 ## 1. Browse
 - [x] Resizable window: maximise, several windows, remembers size and place
