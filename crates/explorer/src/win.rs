@@ -16,7 +16,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const CLASS: PCWSTR = w!("SmoothExplorer");
+const CLASS: PCWSTR = w!("Isles");
 const TICK: usize = 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_NCMOUSELEAVE: u32 = 0x02A2;
@@ -281,7 +281,7 @@ pub fn run(at: Option<String>) -> Result<()> {
             return Err(Error::from_thread());
         }
         let kept = App::kept();
-        let h = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, CLASS, w!("Files"), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 800, None, None, Some(hi.into()), None)?;
+        let h = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, CLASS, w!("Isles"), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 800, None, None, Some(hi.into()), None)?;
         // The glass brings its own shadow, rim and corners.
         let set = |a: DWMWINDOWATTRIBUTE, v: u32| _ = DwmSetWindowAttribute(h, a, &v as *const _ as _, 4);
         set(DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED.0 as u32);
@@ -332,5 +332,5 @@ pub fn run(at: Option<String>) -> Result<()> {
 }
 
 pub fn failed(e: &Error) {
-    unsafe { MessageBoxW(None, &HSTRING::from(format!("Files cannot start.\n\n{e}")), w!("Files"), MB_ICONERROR) };
+    unsafe { MessageBoxW(None, &HSTRING::from(format!("Isles cannot start.\n\n{e}")), w!("Isles"), MB_ICONERROR) };
 }

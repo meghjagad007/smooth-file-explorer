@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/explorer/tour.webp" width="100%" alt="A tour: a picture in the details, a new folder, the filter, the list, a note with tasks and links"></p>
 
-# Smooth Explorer
+# Isles
 
 A file explorer for Windows 11 made of floating glass islands, with Markdown notes on top.
 I liked [Smooth](https://github.com/fursonek/smooth) and wanted a file explorer that looks and feels like it, for daily use.
@@ -45,12 +45,12 @@ The program is real; the files, drives and wallpapers are made up. The wallpaper
 Needs [Rust](https://rustup.rs) and the Visual Studio C++ build tools.
 
 ```
-cargo build -p smooth-explorer --profile fast
-target\fast\smooth-files.exe [folder or note]
+cargo build -p isles --profile fast
+target\fast\isles.exe [folder or note]
 ```
 
 To open folders here from everywhere, right-click the empty space in a folder and choose **Open all folders here**.
-The same again gives them back to Windows Explorer. From a terminal: `smooth-files.exe --default` and `--no-default`.
+The same again gives them back to Windows Explorer. From a terminal: `isles.exe --default` and `--no-default`.
 It is set for your user only. Open and save dialogs, programs that start `explorer.exe` with a folder or "Show in folder", the Recycle Bin and the Control Panel stay with Windows.
 
 ## Credit

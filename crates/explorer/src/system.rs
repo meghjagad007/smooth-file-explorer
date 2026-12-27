@@ -9,10 +9,15 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Shell::*;
 
-const NAME: &str = "Smooth Explorer";
+const NAME: &str = "Isles";
+const EXE: &str = "isles.exe";
+/// What it was called at first. Its traces go when the new name moves in.
+const OLD_NAME: &str = "Smooth Explorer";
+const OLD_EXE: &str = "smooth-files.exe";
+const OLD_NOTE: &str = "SmoothExplorer.md";
 /// File Explorer itself: Win+E, its icon, and `explorer.exe` without a folder.
 const NEW_WINDOW: &str = r"CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}";
-const NOTE: &str = "SmoothExplorer.md";
+const NOTE: &str = "Isles.md";
 
 /// Keys of ours, whose whole contents go when we do.
 fn ours() -> Vec<String> {
@@ -61,11 +66,20 @@ fn remove(base: &str) {
     }
     util::reg_delete(HKEY_CURRENT_USER, &format!(r"{base}\.md\OpenWithProgids"), NOTE);
 }
+/// The kind of note there was under the old name. The keys for folders are the same ones, and have been written over.
+fn remove_old(base: &str) {
+    util::reg_delete_tree(HKEY_CURRENT_USER, &format!(r"{base}\{OLD_NOTE}"));
+    util::reg_delete(HKEY_CURRENT_USER, &format!(r"{base}\.md\OpenWithProgids"), OLD_NOTE);
+}
+fn is_ours(command: &str) -> bool {
+    let c = command.to_lowercase();
+    [EXE, OLD_EXE].iter().any(|e| c.contains(&format!(r"\{e}")))
+}
 const CLASSES: &str = r"Software\Classes";
 
 /// Whether folders open here.
 pub fn is_default() -> bool {
-    util::reg_text(HKEY_CURRENT_USER, &format!(r"{CLASSES}\Directory\shell\open\command"), "").is_some_and(|c| c.to_lowercase().contains("smooth-files.exe"))
+    util::reg_text(HKEY_CURRENT_USER, &format!(r"{CLASSES}\Directory\shell\open\command"), "").is_some_and(|c| is_ours(&c))
 }
 pub fn set_default(on: bool) -> Result<()> {
     if on {
@@ -77,28 +91,42 @@ pub fn set_default(on: bool) -> Result<()> {
         // From where it stays, not from where it was built.
         let exe = install()?;
         write(CLASSES, &exe.to_string_lossy()).inspect_err(|_| remove(CLASSES))?;
+        remove_old(CLASSES);
+        uninstall_old();
     } else if is_default() {
         remove(CLASSES);
+        remove_old(CLASSES);
     }
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
     Ok(())
 }
 
-fn home() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Programs").join(NAME))
+fn home(name: &str) -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Programs").join(name))
 }
-fn shortcut() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join(r"Microsoft\Windows\Start Menu\Programs").join(format!("{NAME}.lnk")))
+fn shortcut(name: &str) -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join(r"Microsoft\Windows\Start Menu\Programs").join(format!("{name}.lnk")))
+}
+/// Only what was put there by us. A window that is still open keeps its program, and then the folder stays too.
+fn uninstall_old() {
+    if let Some(l) = shortcut(OLD_NAME) {
+        let _ = std::fs::remove_file(l);
+    }
+    if let Some(d) = home(OLD_NAME) {
+        let _ = std::fs::remove_file(d.join(OLD_EXE));
+        let _ = std::fs::remove_file(d.join("smooth-files.old.exe"));
+        let _ = std::fs::remove_dir(d);
+    }
 }
 /// Copy the program to where programs of this user live, and tell Start about it.
 fn install() -> Result<PathBuf> {
     let gone = || Error::from(E_FAIL);
-    let (me, dir) = (std::env::current_exe().map_err(Error::from)?, home().ok_or_else(gone)?);
-    let to = dir.join("smooth-files.exe");
+    let (me, dir) = (std::env::current_exe().map_err(Error::from)?, home(NAME).ok_or_else(gone)?);
+    let to = dir.join(EXE);
     if !crate::ops::same(&me, &to) {
         std::fs::create_dir_all(&dir).map_err(Error::from)?;
         // A program that runs can be renamed, but not replaced.
-        let old = dir.join("smooth-files.old.exe");
+        let old = dir.join("isles.old.exe");
         let _ = std::fs::remove_file(&old);
         if std::fs::exists(&to).unwrap_or(false) {
             std::fs::rename(&to, &old).map_err(Error::from)?;
@@ -109,7 +137,7 @@ fn install() -> Result<PathBuf> {
         }
         let _ = std::fs::remove_file(&old);
     }
-    if let Some(l) = shortcut() {
+    if let Some(l) = shortcut(NAME) {
         write_link(&l, &to.to_string_lossy(), "", "Files and notes")?;
     }
     Ok(to)
@@ -141,13 +169,20 @@ mod tests {
     use super::*;
     #[test]
     fn everything_written_goes_again() {
-        let base = format!(r"Software\SmoothExplorerTest{}", std::process::id());
+        let base = format!(r"Software\IslesTest{}", std::process::id());
         let read = |k: &str, n: &str| util::reg_text(HKEY_CURRENT_USER, &format!(r"{base}\{k}"), n);
         util::reg_set_text(HKEY_CURRENT_USER, &format!(r"{base}\.md\OpenWithProgids"), "VSCode.md", "x").unwrap();
         util::reg_set_text(HKEY_CURRENT_USER, &format!(r"{base}\Directory\shell\git"), "", "Git").unwrap();
-        write(&base, r"C:\p\smooth-files.exe").unwrap();
-        assert_eq!(read(r"Directory\shell\open\command", "").as_deref(), Some(r#""C:\p\smooth-files.exe" "%1""#));
+        // As it was left by the first name.
+        util::reg_set_text(HKEY_CURRENT_USER, &format!(r"{base}\.md\OpenWithProgids"), OLD_NOTE, "").unwrap();
+        util::reg_set_text(HKEY_CURRENT_USER, &format!(r"{base}\{OLD_NOTE}\shell\open\command"), "", "x").unwrap();
+        write(&base, r"C:\p\isles.exe").unwrap();
+        assert_eq!(read(r"Directory\shell\open\command", "").as_deref(), Some(r#""C:\p\isles.exe" "%1""#));
         assert_eq!(read(r"Drive\shell", "").as_deref(), Some("open"));
+        remove_old(&base);
+        assert_eq!(read(r".md\OpenWithProgids", OLD_NOTE), None);
+        assert_eq!(read(&format!(r"{OLD_NOTE}\shell\open\command"), ""), None);
+        assert_eq!(read(r".md\OpenWithProgids", NOTE).as_deref(), Some(""));
         remove(&base);
         for (k, n, _) in values("") {
             assert_eq!(read(&k, n), None, "{k} {n}");
@@ -156,6 +191,12 @@ mod tests {
         assert_eq!(read(r"Directory\shell\git", "").as_deref(), Some("Git"));
         assert_eq!(read(r".md\OpenWithProgids", "VSCode.md").as_deref(), Some("x"));
         util::reg_delete_tree(HKEY_CURRENT_USER, &base);
+    }
+    #[test]
+    fn knows_itself_by_both_names() {
+        assert!(is_ours(r#""C:\p\Isles\isles.exe" "%1""#));
+        assert!(is_ours(r#""C:\p\Smooth Explorer\smooth-files.exe" "%1""#));
+        assert!(!is_ours(r#""C:\p\Files\files.exe" "%1""#));
     }
     #[test]
     fn arguments() {

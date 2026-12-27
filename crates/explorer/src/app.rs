@@ -515,7 +515,7 @@ impl App {
             disk::list(&self.link, ticket, place);
         }
         self.st.clock = util::local_now();
-        let title = format!("{} - Files", self.st.tab().place.title());
+        let title = format!("{} - Isles", self.st.tab().place.title());
         if title != self.title {
             self.title = title.clone();
             self.cmds.push(Cmd::Title(title));

@@ -252,7 +252,7 @@ mod tests {
     #[test]
     fn what_is_dragged_names_all_files() {
         let _ = unsafe { OleInitialize(None) };
-        let d = crate::ops::long(&std::env::temp_dir()).join(format!("smooth-explorer-drag-{}", std::process::id()));
+        let d = crate::ops::long(&std::env::temp_dir()).join(format!("isles-drag-{}", std::process::id()));
         std::fs::create_dir_all(d.join("one")).unwrap();
         let v = [d.join("one"), d.join("one\\żółw.txt"), d.join("x.txt")];
         v[1..].iter().for_each(|p| std::fs::write(p, "x").unwrap());
