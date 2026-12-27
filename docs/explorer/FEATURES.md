@@ -17,12 +17,14 @@ Run it: `cargo build -p isles --profile fast`, then `target\fast\isles.exe [fold
 - [~] Sort, filter. Missing: groups, choosing and resizing columns, remembering per folder
 - [x] Live updates when files change on disk
 - [~] Hidden files. Extensions always show. Missing: check boxes
-- [ ] Search in the folder and through the Windows index; Ctrl+P to jump to any file
+- [x] Search: names in the folder and in all below it, and words inside of notes. Home and This PC ask the index of Windows
+- [x] Ctrl+P goes to a file by a few letters: recent ones, pins, workspaces, all below this folder, and the index of Windows
 
 ## 2. Look at files
 - [~] Icons and thumbnails. Missing: OneDrive status marks
 - [x] A note selected with one click reads in the details: tick its tasks, follow its links
-- [~] Preview: whatever Windows has a thumbnail for. Missing: real previews of images, text, code, PDF, video, audio
+- [~] Preview with one click: images, text and code in colour, the first pages of a PDF, video and sound that play in the details. Missing: Office files, zooming into images
+- [x] Files that are only online are not fetched for a preview
 - [x] Details pane and Properties
 
 ## 3. Act on files

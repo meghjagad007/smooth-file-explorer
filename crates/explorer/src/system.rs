@@ -118,6 +118,12 @@ fn uninstall_old() {
         let _ = std::fs::remove_dir(d);
     }
 }
+/// A free name for the program that is replaced. Windows that are open since earlier versions keep theirs until they close.
+fn set_aside(dir: &std::path::Path) -> PathBuf {
+    let names = || std::iter::once("isles.old.exe".to_string()).chain((2..100).map(|n| format!("isles.old{n}.exe"))).map(|n| dir.join(n));
+    names().for_each(|p| _ = std::fs::remove_file(p));
+    names().find(|p| !p.exists()).unwrap_or_else(|| dir.join("isles.old.exe"))
+}
 /// Copy the program to where programs of this user live, and tell Start about it.
 fn install() -> Result<PathBuf> {
     let gone = || Error::from(E_FAIL);
@@ -126,8 +132,7 @@ fn install() -> Result<PathBuf> {
     if !crate::ops::same(&me, &to) {
         std::fs::create_dir_all(&dir).map_err(Error::from)?;
         // A program that runs can be renamed, but not replaced.
-        let old = dir.join("isles.old.exe");
-        let _ = std::fs::remove_file(&old);
+        let old = set_aside(&dir);
         if std::fs::exists(&to).unwrap_or(false) {
             std::fs::rename(&to, &old).map_err(Error::from)?;
         }
@@ -206,5 +211,18 @@ mod tests {
         assert_eq!(w(&["C:\\My", "files"]).as_deref(), Some("C:\\My files"));
         assert_eq!(w(&["/select,C:\\a.txt"]).as_deref(), Some("C:\\a.txt"));
         assert_eq!(w(&["--select", "C:\\a.txt"]).as_deref(), Some("C:\\a.txt"));
+    }
+    #[test]
+    fn old_programs_in_use_stay() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("isles-aside-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("isles.old2.exe"), "").unwrap();
+        let used = std::fs::OpenOptions::new().write(true).create(true).truncate(true).share_mode(0).open(dir.join("isles.old.exe")).unwrap();
+        assert_eq!(set_aside(&dir), dir.join("isles.old2.exe"));
+        assert!(!dir.join("isles.old2.exe").exists());
+        drop(used);
+        assert_eq!(set_aside(&dir), dir.join("isles.old.exe"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
