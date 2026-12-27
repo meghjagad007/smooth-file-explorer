@@ -212,6 +212,13 @@ fn kept_file() -> PathBuf {
 fn quick(s: Option<Spring>) -> Option<Spring> {
     s.map(|s| Spring::new(s.omega, 1.0))
 }
+/// The old short names are not what files are called.
+fn whole(p: Place) -> Place {
+    match p {
+        Place::Folder(f) => Place::Folder(ops::long(&f)),
+        p => p,
+    }
+}
 /// `%APPDATA%` and the like.
 fn expand(s: &str) -> String {
     let mut out = s.to_string();
@@ -274,7 +281,7 @@ impl App {
         caret.visual.SetIsVisible(false)?;
         root.Children()?.InsertAtTop(&caret.visual)?;
 
-        let mut place = Place::parse(&expand(&at.unwrap_or_else(|| kept.place.clone())));
+        let mut place = whole(Place::parse(&expand(&at.unwrap_or_else(|| kept.place.clone()))));
         // A file is shown in its folder.
         let file = place.folder().filter(|p| !p.starts_with(r"\\") && p.is_file()).map(PathBuf::from);
         if let Some(p) = file.as_ref().and_then(|f| f.parent()) {
@@ -1730,7 +1737,7 @@ impl App {
             }
             return;
         }
-        let place = Place::parse(&expand(&t.text));
+        let place = whole(Place::parse(&expand(&t.text)));
         match place.folder() {
             // A share may take long to answer; its listing says if it is not there.
             Some(p) if !p.starts_with(r"\\") && p.is_file() => {
