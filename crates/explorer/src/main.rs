@@ -6,12 +6,14 @@ mod disk;
 mod drag;
 mod model;
 mod ops;
+mod system;
 mod view;
 mod win;
 
 fn main() {
-    let at = std::env::args().nth(1);
-    if let Err(e) = win::run(at) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let done = system::command(&args).unwrap_or_else(|| win::run(system::wish(&args)));
+    if let Err(e) = done {
         win::failed(&e);
         std::process::exit(1);
     }

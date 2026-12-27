@@ -110,6 +110,8 @@ pub enum Act {
     CopyPath,
     Reveal,
     Properties,
+    /// Whether other programs open folders here.
+    Default,
     Deselect,
 }
 
