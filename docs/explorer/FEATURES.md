@@ -26,7 +26,7 @@ Run it: `cargo build -p smooth-explorer --profile fast`, then `target\fast\smoot
 - [~] Cut, copy, paste, inline rename, new folder; duplicate by pasting into the same folder. Missing: batch rename, new file
 - [~] Delete to Recycle Bin; undo for all of these, never touching what was there before. Missing: permanent delete, redo
 - [~] Copy progress, pause, cancel, name conflicts, administrator prompts: the dialogs Windows has. Missing: our own look, and trying each of them
-- [ ] Drag and drop inside the app and with other programs
+- [~] Drag and drop between folders, tabs, the sidebar, the path and other programs; Ctrl copies, Shift moves. Missing: the menu of the right button, links, things that are no files yet (mail attachments)
 - [~] Right-click menu. Missing: entries other programs add
 - [~] Copy as path. Missing: open with, share, shortcuts, ZIP and extract
 - [ ] Map network drives, eject, format; restore and empty Recycle Bin

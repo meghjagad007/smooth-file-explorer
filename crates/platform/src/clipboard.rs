@@ -141,7 +141,7 @@ pub fn dropped(d: HDROP) -> Vec<String> {
     }
     all_dropped(d)
 }
-fn all_dropped(d: HDROP) -> Vec<String> {
+pub fn all_dropped(d: HDROP) -> Vec<String> {
     unsafe {
         (0..DragQueryFileW(d, u32::MAX, None))
             .map(|i| {

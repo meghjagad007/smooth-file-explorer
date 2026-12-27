@@ -3,6 +3,7 @@
 //! rename and delete them.
 mod app;
 mod disk;
+mod drag;
 mod model;
 mod ops;
 mod view;

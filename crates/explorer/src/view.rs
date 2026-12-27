@@ -9,7 +9,7 @@ use smooth_core::{rect, Rect};
 use smooth_motion::Motion;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 /// Glyphs of Segoe Fluent Icons.
@@ -219,7 +219,10 @@ impl State {
     }
     /// Whether something can be moved, renamed and deleted. Drives and the user's own main folders stay.
     pub fn loose(&self, e: &Entry) -> bool {
-        e.space.is_none() && e.path.parent().is_some() && !self.known.iter().map(|k| &k.path).chain(&self.firm).any(|p| crate::ops::same(p, &e.path))
+        e.space.is_none() && self.loose_path(&e.path)
+    }
+    pub fn loose_path(&self, p: &Path) -> bool {
+        p.parent().is_some() && !self.known.iter().map(|k| &k.path).chain(&self.firm).any(|k| crate::ops::same(k, p))
     }
     /// How much of the files island is above the files.
     pub fn head(&self) -> f32 {

@@ -1,7 +1,7 @@
 //! The window: one without a frame, whose islands are drawn by the compositor and whose gaps move it.
 use crate::app::{App, Cmd, Hit};
-use crate::disk;
 use crate::model::Mods;
+use crate::{disk, drag};
 use smooth_platform::{clipboard, util};
 use std::cell::RefCell;
 use windows::core::*;
@@ -30,7 +30,7 @@ fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f))
 }
 /// The same, and then everything that follows from it.
-fn then(h: HWND, f: impl FnOnce(&mut App)) {
+pub fn then(h: HWND, f: impl FnOnce(&mut App)) {
     let Some((cmds, wait)) = with(|a| {
         f(a);
         a.flush();
@@ -45,6 +45,11 @@ fn then(h: HWND, f: impl FnOnce(&mut App)) {
     for c in cmds {
         obey(h, c);
     }
+}
+
+/// Whether no files are being changed.
+pub fn idle() -> bool {
+    with(|a| a.idle()).unwrap_or(true)
 }
 
 fn obey(h: HWND, c: Cmd) {
@@ -63,6 +68,8 @@ fn obey(h: HWND, c: Cmd) {
                     then(h, |a| a.clipped(f, cut));
                 }
             }
+            Cmd::Drag(f, loose) => drag::start(util::id(h), &f, loose),
+            Cmd::LetGo => drag::let_go(),
             Cmd::Capture(true) => _ = SetCapture(h),
             Cmd::Capture(false) => _ = ReleaseCapture(),
             Cmd::Cursor(text) => _ = LoadCursorW(None, if text { IDC_IBEAM } else { IDC_ARROW }).map(|c| SetCursor(Some(c))),
@@ -237,6 +244,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 return LRESULT(0);
             }
             WM_DESTROY => {
+                drag::refuse(util::id(h));
                 let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
                 let _ = GetWindowPlacement(h, &mut p);
                 let r = p.rcNormalPosition;
@@ -303,6 +311,7 @@ pub fn run(at: Option<String>) -> Result<()> {
         // The new frame counts from now on.
         let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         then(h, |a| a.enter());
+        drag::accept(util::id(h));
 
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {

@@ -1,5 +1,6 @@
 //! The program behind the window: what happens, and what has to be drawn because of it.
 use crate::disk::{self, Link, Msg, Pictures, Watch};
+use crate::drag::{how, How, Wish};
 use crate::model::*;
 use crate::ops::{self, Job, Outcome, Undo};
 use crate::view::*;
@@ -38,6 +39,10 @@ pub enum Cmd {
     Clip(Clip),
     /// Files to paste somewhere, and whether they are to leave where they are.
     Files(Vec<String>, bool),
+    /// Take files along with the pointer, and whether they may leave where they are.
+    Drag(Vec<String>, bool),
+    /// Whatever other programs gave us is not needed any more.
+    LetGo,
     Capture(bool),
     Cursor(bool),
 }
@@ -53,6 +58,8 @@ pub enum Hit {
 enum Down {
     Spot(Isle, usize),
     Text(Field),
+    /// A file, where it was taken, and whether the others are only let go of once it turns out to be a click.
+    Item(usize, (f32, f32), Option<Mods>),
     /// Where the frame starts, in the coordinates of the files, and what was selected before.
     Band((f32, f32), BTreeSet<usize>),
     /// How far below the top of the bar it was taken.
@@ -119,6 +126,19 @@ struct Strip {
     stale: bool,
 }
 
+/// Files held over the window.
+struct Held {
+    files: Vec<PathBuf>,
+    loose: bool,
+    at: (f32, f32),
+    /// Where they would go, and how.
+    aim: Option<(PathBuf, How)>,
+    /// The tab they are over, and since when.
+    tab: Option<(usize, Instant)>,
+}
+/// How long files are held over a tab before it opens.
+const TAB_WAIT: Duration = Duration::from_millis(600);
+
 struct Menu {
     panel: Panel,
     items: Vec<Item>,
@@ -156,6 +176,7 @@ pub struct App {
     relay: bool,
     placed: bool,
     down: Option<Down>,
+    held: Option<Held>,
     mouse: Option<(f32, f32)>,
     watch: Option<Watch>,
     tickets: u64,
@@ -304,6 +325,7 @@ impl App {
             relay: true,
             placed: false,
             down: None,
+            held: None,
             mouse: None,
             watch: None,
             tickets: 0,
@@ -902,6 +924,7 @@ impl App {
         if again || !self.leaving.is_empty() {
             self.after(100);
         }
+        self.hold(now);
         self.wake();
         if let Some((x, y)) = self.mouse.filter(|_| self.down.is_none()) {
             self.point_at(x, y);
@@ -953,6 +976,20 @@ impl App {
         match self.down.take() {
             None => self.point_at(x, y),
             Some(Down::Spot(i, n)) => self.down = Some(Down::Spot(i, n)),
+            Some(Down::Item(f, from, late)) => {
+                // A hand is never quite still.
+                if (x - from.0).abs().max((y - from.1).abs()) < 5.0 {
+                    self.down = Some(Down::Item(f, from, late));
+                    return;
+                }
+                self.cmds.push(Cmd::Capture(false));
+                let sel = self.st.tab().selected();
+                // Drives stay where they are.
+                if self.st.tab().sel.contains(&f) && sel.iter().all(|e| e.space.is_none()) {
+                    let loose = sel.iter().all(|e| self.st.loose(e));
+                    self.cmds.push(Cmd::Drag(self.paths(), loose));
+                }
+            }
             Some(Down::Text(f)) => {
                 self.caret_to(f, x, true);
                 self.down = Some(Down::Text(f));
@@ -1079,8 +1116,13 @@ impl App {
         match self.file_at(x, y) {
             Some(_) if twice && !m.ctrl && !m.shift => self.act(Act::Open),
             Some(f) => {
-                self.tab_mut().click(f, m);
-                self.chosen();
+                // All that is selected may be about to go somewhere.
+                let late = self.st.tab().sel.contains(&f) && !m.shift;
+                if !late {
+                    self.tab_mut().click(f, m);
+                    self.chosen();
+                }
+                self.down = Some(Down::Item(f, (x, y), late.then_some(m)));
             }
             None if v.contains(x, y) => {
                 let was = if m.ctrl { self.st.tab().sel.clone() } else { BTreeSet::new() };
@@ -1105,6 +1147,10 @@ impl App {
                     self.close_menu();
                     self.act(act);
                 }
+            }
+            Some(Down::Item(f, _, Some(m))) if self.st.tab().item(f).is_some() => {
+                self.tab_mut().click(f, m);
+                self.chosen();
             }
             Some(Down::Band(..)) => _ = self.files.band.hide(self.st.motion.content_out()),
             _ => {}
@@ -1132,6 +1178,121 @@ impl App {
         if let Some(p) = place {
             self.open_tab(p, false);
         }
+    }
+
+    // ---- files held over the window ----
+
+    pub fn drag_enter(&mut self, files: Vec<PathBuf>) {
+        self.elsewhere();
+        self.mouse = None;
+        let loose = files.iter().all(|f| self.st.loose_path(f));
+        self.held = Some(Held { files, loose, at: (0.0, 0.0), aim: None, tab: None });
+    }
+    /// The folder at a place in the window.
+    fn folder_at(&self, x: f32, y: f32) -> Option<PathBuf> {
+        let place = match self.island(x, y)? {
+            (Isle::Files, None) => match self.file_at(x, y).and_then(|i| self.st.tab().item(i)) {
+                Some(e) if e.dir => return Some(e.path.clone()),
+                _ => self.st.tab().place.clone(),
+            },
+            (i, Some(n)) => match &self.panel(i).spots[n].act {
+                Act::Tab(t) | Act::CloseTab(t) => self.st.tabs.get(*t)?.place.clone(),
+                Act::Go(p) => p.clone(),
+                Act::Up => self.st.tab().place.parent()?,
+                // The last part of the path is where we are.
+                Act::Edit(Field::Address) => self.st.tab().place.clone(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        place.folder().map(PathBuf::from)
+    }
+    /// Returns what letting go here would do.
+    pub fn drag_over(&mut self, x: i32, y: i32, wish: Wish) -> Option<How> {
+        let (x, y) = self.units(x, y);
+        let to = self.folder_at(x, y);
+        let tab = self.island(x, y).and_then(|(i, n)| match self.panel(i).spots[n?].act {
+            Act::Tab(t) | Act::CloseTab(t) => Some(t),
+            _ => None,
+        });
+        let h = self.held.as_mut()?;
+        h.at = (x, y);
+        let aim = to.and_then(|t| how(&h.files, &t, wish, h.loose).map(|how| (t, how)));
+        if h.tab.map(|t| t.0) != tab {
+            h.tab = tab.map(|t| (t, Instant::now()));
+        }
+        let new = h.aim != aim;
+        h.aim = aim.clone();
+        if new {
+            let what = count(h.files.len(), "item", "items");
+            // Until it is let go.
+            const EVER: Duration = Duration::from_secs(86400);
+            self.st.note = aim.as_ref().map(|(to, how)| (format!("{} {what} to {}", if *how == How::Move { "Move" } else { "Copy" }, Place::Folder(to.clone()).title()), false));
+            self.note_end = Instant::now() + EVER;
+            self.lay_note();
+        }
+        self.light();
+        self.after(30);
+        aim.map(|a| a.1)
+    }
+    /// Light up what the files would go into.
+    fn light(&mut self) {
+        let Some(h) = &self.held else { return };
+        let ((x, y), good) = (h.at, h.aim.is_some());
+        let file = good && self.file_at(x, y).and_then(|i| self.st.tab().item(i)).is_none_or(|e| e.dir);
+        let was = self.st.hover;
+        let on_files = matches!(self.island(x, y), Some((Isle::Files, None)));
+        if good && (file || !on_files) {
+            self.point_at(x, y);
+        } else {
+            self.point_at(-1e4, -1e4);
+        }
+        let strong = self.st.pal.accent.alpha(0.38);
+        let _ = self.files.hover.color(&self.gfx, strong);
+        if let Some((i, _)) = self.st.hover.filter(|_| self.st.hover != was) {
+            let _ = self.panel(i).hover.color(&self.gfx, strong);
+        }
+    }
+    /// Files held still: tabs open, and the list moves along at its ends.
+    fn hold(&mut self, now: Instant) {
+        const EDGE: f32 = 44.0;
+        let Some(h) = &self.held else { return };
+        let (x, y) = h.at;
+        if let Some((t, _)) = h.tab.filter(|(t, since)| *t != self.st.now && now - *since >= TAB_WAIT) {
+            self.act(Act::Tab(t));
+        }
+        let v = self.view();
+        if v.contains(x, y) {
+            let by = (y - v.bottom() + EDGE).max(0.0) + (y - v.y - EDGE).min(0.0);
+            let to = (self.files.scroll.target() + by * 0.5).clamp(0.0, self.limit());
+            if by != 0.0 && to != self.files.scroll.target() {
+                self.scroll_to(to, None);
+                self.light();
+            }
+        }
+        self.after(30);
+    }
+    pub fn drag_end(&mut self) {
+        if self.held.take().is_none() {
+            return;
+        }
+        self.st.note = None;
+        self.lay_note();
+        self.point_at(-1e4, -1e4);
+        let _ = self.files.hover.color(&self.gfx, self.st.pal.glow);
+    }
+    pub fn drag_drop(&mut self) {
+        let what = self.held.as_mut().and_then(|h| Some((std::mem::take(&mut h.files), h.aim.take()?)));
+        self.drag_end();
+        if let Some((from, (to, how))) = what {
+            self.start(match how {
+                How::Copy => Job::Copy { from, to },
+                How::Move => Job::Move { from, to, clip: 0 },
+            });
+        }
+    }
+    pub fn idle(&self) -> bool {
+        self.busy == 0
     }
 
     // ---- menus ----
@@ -1416,6 +1577,9 @@ impl App {
     fn done(&mut self, o: Outcome) {
         self.busy -= 1;
         self.forget_cut();
+        if self.busy == 0 {
+            self.cmds.push(Cmd::LetGo);
+        }
         if self.closing && self.busy == 0 {
             self.cmds.push(Cmd::Quit);
             return;
