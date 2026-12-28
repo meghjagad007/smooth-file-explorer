@@ -33,6 +33,10 @@ Every detail, including what is still missing in the finished parts: [FEATURES.m
 
 <p align="center"><img src="docs/explorer/files.webp" width="100%" alt="Files: thumbnails, details and what can be done with a selection"></p>
 
+A workspace keeps files and folders from different places together. Drag them in and open it; nothing is moved or copied:
+
+<p align="center"><img src="docs/explorer/workspace.webp" width="100%" alt="Making a workspace: dragging a note, a picture and a folder in, one more from another folder, then opening it"></p>
+
 <p align="center"><img src="docs/explorer/spaces.webp" width="100%" alt="A workspace: files from several places together, and a note read in the details"></p>
 
 <p align="center"><img src="docs/explorer/find.webp" width="100%" alt="Going to a file by a few letters, and code read in the details"></p>
