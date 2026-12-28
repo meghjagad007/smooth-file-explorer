@@ -421,7 +421,7 @@ mod tests {
     impl Room {
         fn new(name: &str) -> Room {
             unsafe { _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-            let p = long(&std::env::temp_dir()).join(format!("isles-{name}-{}", std::process::id()));
+            let p = long(&std::env::temp_dir()).join(format!("smooth-explorer-{name}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&p);
             for d in ["a", "b"] {
                 fs::create_dir_all(p.join(d)).unwrap();

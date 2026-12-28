@@ -36,8 +36,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable --no-self-update && rustup default stable
-      - run: cargo build --release --locked -p isles
+      - run: cargo build --release --locked -p smooth-file-explorer -p smooth-shell
       - uses: actions/upload-artifact@v4
         with:
-          name: isles-x64
-          path: target/release/isles.exe
+          name: smooth-file-explorer-x64
+          path: |
+            target/release/smooth-file-explorer.exe
+            target/release/smooth.exe

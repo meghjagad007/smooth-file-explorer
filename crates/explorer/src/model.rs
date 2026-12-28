@@ -1,5 +1,6 @@
 //! What the explorer decides without asking Windows: places, tabs, order, selection, where things go.
 use serde::{Deserialize, Serialize};
+use smooth_core::config::Top;
 use smooth_core::date::{clock, minutes, Date};
 use smooth_core::search;
 use smooth_core::{rect, Rect};
@@ -127,6 +128,14 @@ impl Entry {
         self.path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
     }
     /// Something Windows can draw a picture of the inside of.
+    /// Looks like every other file with its ending. Others may have an icon or a small picture of their own.
+    pub fn plain(&self) -> bool {
+        const PLAIN: [&str; 40] = [
+            "txt", "log", "ini", "cfg", "conf", "toml", "json", "xml", "yml", "yaml", "csv", "dll", "sys", "dat", "bin", "db", "tmp", "bak", "lock", "js", "ts", "tsx", "jsx", "css", "rs", "py", "c",
+            "h", "cpp", "hpp", "cs", "java", "go", "sh", "bat", "cmd", "ps1", "nls", "mui", "zip",
+        ];
+        !self.dir && !self.gone && PLAIN.contains(&self.ext().as_str())
+    }
     pub fn pictured(&self) -> bool {
         const KNOWN: [&str; 19] = ["png", "jpg", "jpeg", "gif", "bmp", "webp", "avif", "heic", "tif", "tiff", "ico", "svg", "mp4", "mov", "mkv", "webm", "avi", "wmv", "m4v"];
         KNOWN.contains(&self.ext().as_str())
@@ -144,46 +153,46 @@ pub enum Sort {
 
 /// `a2` before `a10`, and capitals do not matter.
 pub fn natural(a: &str, b: &str) -> Ordering {
-    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
-    let number = |it: &mut std::iter::Peekable<std::str::Chars>| {
-        let mut s = String::new();
-        while let Some(c) = it.next_if(|c| c.is_ascii_digit()) {
-            s.push(c);
-        }
-        s.trim_start_matches('0').to_string()
-    };
+    // This runs hundreds of thousands of times for a large folder, so it takes nothing apart that it need not.
+    fn number(s: &str) -> (&str, &str) {
+        let n = s.bytes().take_while(u8::is_ascii_digit).count();
+        (s[..n].trim_start_matches('0'), &s[n..])
+    }
+    let (mut x, mut y) = (a, b);
     loop {
-        match (x.peek().copied(), y.peek().copied()) {
+        match (x.chars().next(), y.chars().next()) {
             (None, None) => return a.cmp(b),
             (None, _) => return Ordering::Less,
             (_, None) => return Ordering::Greater,
             (Some(p), Some(q)) if p.is_ascii_digit() && q.is_ascii_digit() => {
-                let (m, n) = (number(&mut x), number(&mut y));
-                match m.len().cmp(&n.len()).then_with(|| m.cmp(&n)) {
-                    Ordering::Equal => {}
+                let ((m, r), (n, t)) = (number(x), number(y));
+                match m.len().cmp(&n.len()).then_with(|| m.cmp(n)) {
+                    Ordering::Equal => (x, y) = (r, t),
                     o => return o,
                 }
             }
             (Some(p), Some(q)) => {
-                match p.to_lowercase().cmp(q.to_lowercase()) {
-                    Ordering::Equal => {}
-                    o => return o,
+                if p != q {
+                    let o = if p.is_ascii() && q.is_ascii() { p.to_ascii_lowercase().cmp(&q.to_ascii_lowercase()) } else { p.to_lowercase().cmp(q.to_lowercase()) };
+                    if o.is_ne() {
+                        return o;
+                    }
                 }
-                x.next();
-                y.next();
+                (x, y) = (&x[p.len_utf8()..], &y[q.len_utf8()..]);
             }
         }
     }
 }
 
-fn order(a: &Entry, b: &Entry, sort: Sort, down: bool) -> Ordering {
+fn order(a: &Entry, b: &Entry, sort: Sort, down: bool, mixed: bool) -> Ordering {
     let by = match sort {
         Sort::Name => natural(&a.name, &b.name),
         Sort::Date => a.modified.cmp(&b.modified),
         Sort::Kind => a.kind.cmp(&b.kind),
         Sort::Size => a.size.cmp(&b.size),
     };
-    b.dir.cmp(&a.dir).then(if down { by.reverse() } else { by }).then_with(|| natural(&a.name, &b.name))
+    let kind = if mixed { Ordering::Equal } else { b.dir.cmp(&a.dir) };
+    kind.then(if down { by.reverse() } else { by }).then_with(|| natural(&a.name, &b.name))
 }
 
 /// How a click changes what is selected.
@@ -216,6 +225,8 @@ pub struct Tab {
     /// To be selected once the listing arrives.
     pub wanted: BTreeSet<PathBuf>,
     pub ticket: u64,
+    /// Folders are among the files, and not before them.
+    pub mixed: bool,
 }
 
 impl Tab {
@@ -237,6 +248,7 @@ impl Tab {
             error: None,
             wanted: BTreeSet::new(),
             ticket: 0,
+            mixed: false,
         }
     }
     fn land(&mut self, place: Place) {
@@ -329,11 +341,11 @@ impl Tab {
             v.sort_by(|a, b| {
                 let by = if a.0 && sort == Sort::Name { a.1.cmp(&b.1) } else { Ordering::Equal };
                 let (x, y) = (&all[a.2], &all[b.2]);
-                a.0.cmp(&b.0).then(by).then_with(|| if sorted || a.0 { order(x, y, sort, down) } else { a.2.cmp(&b.2) })
+                a.0.cmp(&b.0).then(by).then_with(|| if sorted || a.0 { order(x, y, sort, down, self.mixed) } else { a.2.cmp(&b.2) })
             });
             self.shown = v.into_iter().map(|x| x.2).collect();
         } else if self.place.sorted() {
-            self.shown.sort_by(|&a, &b| order(&all[a], &all[b], sort, down));
+            self.shown.sort_by(|&a, &b| order(&all[a], &all[b], sort, down, self.mixed));
         }
         self.sel = (0..self.shown.len()).filter(|&i| keep.contains(&all[self.shown[i]].path)).collect();
         self.focus = self.sel.first().copied();
@@ -404,9 +416,9 @@ impl Grid {
         let cols = (room / (icon + 44.0).max(108.0)).floor().max(1.0);
         Grid { cols: cols as usize, cell: (room / cols, icon + 60.0), pad: (PAD, 4.0), count }
     }
-    pub fn list(w: f32, count: usize) -> Grid {
+    pub fn list(w: f32, count: usize, compact: bool) -> Grid {
         const PAD: f32 = 10.0;
-        Grid { cols: 1, cell: ((w - 2.0 * PAD).max(1.0), 34.0), pad: (PAD, 2.0), count }
+        Grid { cols: 1, cell: ((w - 2.0 * PAD).max(1.0), if compact { 27.0 } else { 34.0 }), pad: (PAD, 2.0), count }
     }
     pub fn item(&self, i: usize) -> Rect {
         rect(self.pad.0 + (i % self.cols) as f32 * self.cell.0, self.pad.1 + (i / self.cols) as f32 * self.cell.1, self.cell.0, self.cell.1)
@@ -442,6 +454,8 @@ impl Grid {
 /// The islands of a window.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Isles {
+    /// Under the four at the top, unless each is one of its own.
+    pub top: Option<Rect>,
     pub tabs: Rect,
     pub address: Rect,
     pub search: Rect,
@@ -470,17 +484,29 @@ pub struct Sides {
     pub details: Option<f32>,
 }
 
-pub fn isles(w: f32, h: f32, tabs: usize, want: Sides) -> Isles {
+pub fn isles(w: f32, h: f32, tabs: usize, want: Sides, style: Top) -> Isles {
     let mut all = rect(0.0, 0.0, w, h).inset(MARGIN, MARGIN);
     let mut top = all.cut_top(TOP);
+    let mut under = None;
+    match style {
+        Top::Islands => {}
+        Top::Joined => under = Some(top),
+        Top::Edge => {
+            // As high as the others, but from the very top.
+            under = Some(rect(0.0, 0.0, w, TOP));
+            top = rect(6.0, 0.0, w - 12.0, TOP);
+            all = rect(all.x, all.y - MARGIN, all.w, all.h + MARGIN);
+        }
+    }
     all.cut_top(GAP);
-    let buttons = top.cut_right(if w < 900.0 { 120.0 } else { 140.0 });
-    top.cut_right(GAP);
+    let gap = if under.is_some() { 2.0 } else { GAP };
+    let buttons = top.cut_right(if w < 900.0 { 120.0 } else { 172.0 });
+    top.cut_right(gap);
     let search = top.cut_right((w * 0.2).clamp(120.0, 280.0));
-    top.cut_right(GAP);
+    top.cut_right(gap);
     let wish = tabs as f32 * TAB + TAB_PLUS + 8.0;
     let tabs = top.cut_left(wish.min(top.w * if w < 900.0 { 0.38 } else { 0.55 }));
-    top.cut_left(GAP);
+    top.cut_left(gap);
     let or = |own: f32, auto: f32| if own > 0.0 { own } else { auto };
     // Each leaves enough for the others.
     let mut left = all.w - FILES;
@@ -501,7 +527,7 @@ pub fn isles(w: f32, h: f32, tabs: usize, want: Sides) -> Isles {
         all.cut_right(GAP);
         d
     });
-    Isles { tabs, address: top, search, buttons, side, files: all, details }
+    Isles { top: under, tabs, address: top, search, buttons, side, files: all, details }
 }
 
 pub fn bytes(n: u64) -> String {
@@ -598,6 +624,13 @@ mod tests {
         assert_eq!(names(&t), ["_x", "c", "b", "a"]);
     }
     #[test]
+    fn folders_among_files() {
+        let mut t = tab(&["_x", "a", "z"]);
+        t.mixed = true;
+        t.arrange(Sort::Name, true, false);
+        assert_eq!(names(&t), ["z", "a", "_x"]);
+    }
+    #[test]
     fn the_selection_survives_a_new_listing() {
         let mut t = tab(&["a", "b", "c"]);
         t.click(1, Mods::default());
@@ -655,7 +688,7 @@ mod tests {
     }
     #[test]
     fn items_are_where_they_are_drawn() {
-        for g in [Grid::icons(700.0, 72.0, 23), Grid::list(700.0, 23), Grid::icons(40.0, 72.0, 3)] {
+        for g in [Grid::icons(700.0, 72.0, 23), Grid::list(700.0, 23, false), Grid::list(700.0, 23, true), Grid::icons(40.0, 72.0, 3)] {
             for i in 0..g.count {
                 let (x, y) = g.item(i).center_point();
                 assert_eq!(g.at(x, y), Some(i));
@@ -671,13 +704,13 @@ mod tests {
         let wide = [None, Some(0.0), Some(100.0), Some(300.0), Some(5000.0)];
         let wants = wide.iter().flat_map(|&side| wide.iter().map(move |&details| Sides { side, details }));
         for (w, want) in [640.0, 720.0, 800.0, 1000.0, 1280.0, 2560.0].iter().flat_map(|&w| wants.clone().map(move |s| (w, s))) {
-            for tabs in [1, 3, 20] {
-                let i = isles(w, 700.0, tabs, want);
+            for (tabs, style) in [1, 3, 20].into_iter().flat_map(|n| Top::ALL.iter().map(move |s| (n, *s))) {
+                let i = isles(w, 700.0, tabs, want, style);
                 assert!(i.files.w >= FILES - 0.1 || i.side.is_none() && i.details.is_none(), "{w} {want:?} {i:?}");
                 assert_eq!((i.side.is_some(), i.details.is_some()), (want.side.is_some(), want.details.is_some() && (w > 759.0 || want.side.is_none())));
                 let v: Vec<Rect> = [Some(i.tabs), Some(i.address), Some(i.search), Some(i.buttons), i.side, Some(i.files), i.details].into_iter().flatten().collect();
                 for (n, a) in v.iter().enumerate() {
-                    assert!(a.w > 90.0 && a.x >= MARGIN && a.right() <= w - MARGIN + 0.1, "{w} {tabs} {a:?}");
+                    assert!(a.w > 90.0 && a.x >= 6.0 && a.right() <= w - 6.0 + 0.1, "{w} {tabs} {a:?}");
                     for b in &v[n + 1..] {
                         assert!(a.right() <= b.x || b.right() <= a.x || a.bottom() <= b.y || b.bottom() <= a.y, "{w} {a:?} {b:?}");
                     }

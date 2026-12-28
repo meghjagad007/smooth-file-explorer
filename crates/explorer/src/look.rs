@@ -14,6 +14,7 @@ use windows::Media::Core::MediaSource;
 use windows::Media::Playback::MediaPlayer;
 use windows::Storage::StorageFile;
 use windows::Storage::Streams::*;
+use windows::Win32::UI::HiDpi::GetDpiForSystem;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -184,7 +185,8 @@ fn pages(path: &Path, each: &mut dyn FnMut(Pixels, u32) -> bool) -> Result<()> {
     for i in 0..of.min(crate::view::SHEETS) {
         let page = doc.GetPage(i)?;
         let o = PdfPageRenderOptions::new()?;
-        o.SetDestinationWidth(WIDE)?;
+        // It counts in units of the screen, and pictures in pixels.
+        o.SetDestinationWidth(WIDE * 96 / unsafe { GetDpiForSystem() }.max(96))?;
         let to = InMemoryRandomAccessStream::new()?;
         page.RenderWithOptionsToStreamAsync(&to, &o)?.join()?;
         let n = to.Size()? as u32;
@@ -220,7 +222,7 @@ mod tests {
     use super::*;
     #[test]
     fn text_in_any_dress() {
-        let f = std::env::temp_dir().join(format!("isles-look-{}.txt", std::process::id()));
+        let f = std::env::temp_dir().join(format!("smooth-explorer-look-{}.txt", std::process::id()));
         let see = |b: &[u8]| {
             std::fs::write(&f, b).unwrap();
             match text(&f) {
@@ -252,7 +254,7 @@ mod tests {
         s += "xref\n0 5\n0000000000 65535 f \n";
         at.iter().for_each(|a| s += &format!("{a:010} 00000 n \n"));
         s += &format!("trailer\n<</Size 5/Root 1 0 R>>\nstartxref\n{x}\n%%EOF\n");
-        let f = std::env::temp_dir().join(format!("isles-look-{}.pdf", std::process::id()));
+        let f = std::env::temp_dir().join(format!("smooth-explorer-look-{}.pdf", std::process::id()));
         std::fs::write(&f, s).unwrap();
         let mut seen = vec![];
         let done = pages(&f, &mut |p, of| {
@@ -261,6 +263,6 @@ mod tests {
         });
         std::fs::remove_file(&f).unwrap();
         done.unwrap();
-        assert_eq!(seen, [(900, 1350, 2); 2]);
+        assert!(seen.len() == 2 && seen.iter().all(|s| s.2 == 2 && s.0.abs_diff(900) < 3 && s.1.abs_diff(1350) < 4), "{seen:?}");
     }
 }

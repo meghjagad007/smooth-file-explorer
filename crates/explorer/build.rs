@@ -4,11 +4,11 @@ fn main() {
     let mut r = winresource::WindowsResource::new();
     r.set_icon("res/files.ico")
         .set_manifest_file("res/files.manifest")
-        .set("ProductName", "Isles")
-        .set("FileDescription", "Isles")
-        .set("CompanyName", "Isles")
-        .set("OriginalFilename", "isles.exe")
-        .set("InternalName", "isles")
+        .set("ProductName", "Smooth File Explorer")
+        .set("FileDescription", "Smooth File Explorer")
+        .set("CompanyName", "Smooth File Explorer")
+        .set("OriginalFilename", "smooth-file-explorer.exe")
+        .set("InternalName", "smooth-file-explorer")
         .set("LegalCopyright", "Smooth contributors and meghjagad007, GPL-3.0");
     if let Err(e) = r.compile() {
         println!("cargo:warning=no icon: {e}");

@@ -2,7 +2,7 @@
 use crate::app::{App, Cmd, Hit, Pointer};
 use crate::model::Mods;
 use crate::{disk, drag};
-use smooth_platform::{clipboard, util};
+use smooth_platform::{bridge, clipboard, util};
 use std::cell::RefCell;
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -16,8 +16,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const CLASS: PCWSTR = w!("Isles");
+const CLASS: PCWSTR = bridge::EXPLORER;
 const TICK: usize = 1;
+const CALM: usize = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_NCMOUSELEAVE: u32 = 0x02A2;
 
@@ -38,8 +39,11 @@ pub fn then(h: HWND, f: impl FnOnce(&mut App)) {
     }) else {
         return;
     };
-    if let Some(ms) = wait {
-        unsafe { SetTimer(Some(h), TICK, ms, None) };
+    unsafe {
+        if let Some(ms) = wait {
+            SetTimer(Some(h), TICK, ms, None);
+        }
+        SetTimer(Some(h), CALM, 8000, None);
     }
     // These may send messages back here, so nothing is borrowed any more.
     for c in cmds {
@@ -242,6 +246,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 then(h, |a| a.tick());
                 return LRESULT(0);
             }
+            // Nothing happened for a while, and nothing will run until something does.
+            WM_TIMER if w.0 == CALM => {
+                let _ = KillTimer(Some(h), CALM);
+                with(|a| a.calm());
+                return LRESULT(0);
+            }
             disk::WAKE => {
                 then(h, |a| a.news());
                 return LRESULT(0);
@@ -269,6 +279,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 PostQuitMessage(0);
                 return LRESULT(0);
             }
+            _ if m == bridge::changed() => {
+                then(h, |a| a.look(true));
+                return LRESULT(0);
+            }
             _ => {}
         }
         DefWindowProcW(h, m, w, l)
@@ -278,6 +292,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
 pub fn run(at: Option<String>) -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        smooth_compose::gfx::prepare();
         RoInitialize(RO_INIT_SINGLETHREADED)?;
         // Animations need it for as long as the thread runs.
         let _queue = CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?;
@@ -289,7 +304,7 @@ pub fn run(at: Option<String>) -> Result<()> {
             return Err(Error::from_thread());
         }
         let kept = App::kept();
-        let h = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, CLASS, w!("Isles"), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 800, None, None, Some(hi.into()), None)?;
+        let h = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, CLASS, w!("Smooth File Explorer"), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 800, None, None, Some(hi.into()), None)?;
         // The glass brings its own shadow, rim and corners.
         let set = |a: DWMWINDOWATTRIBUTE, v: u32| _ = DwmSetWindowAttribute(h, a, &v as *const _ as _, 4);
         set(DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED.0 as u32);
@@ -323,6 +338,8 @@ pub fn run(at: Option<String>) -> Result<()> {
             SW_SHOWNORMAL
         };
         let p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, showCmd: show.0 as u32, rcNormalPosition: r, ..Default::default() };
+        // Files that are known already are in the first picture.
+        then(h, |a| a.news());
         SetWindowPlacement(h, &p)?;
         // The new frame counts from now on.
         let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
@@ -340,5 +357,5 @@ pub fn run(at: Option<String>) -> Result<()> {
 }
 
 pub fn failed(e: &Error) {
-    unsafe { MessageBoxW(None, &HSTRING::from(format!("Isles cannot start.\n\n{e}")), w!("Isles"), MB_ICONERROR) };
+    unsafe { MessageBoxW(None, &HSTRING::from(format!("Smooth File Explorer cannot start.\n\n{e}")), w!("Smooth File Explorer"), MB_ICONERROR) };
 }

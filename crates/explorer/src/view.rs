@@ -11,6 +11,7 @@ use crate::vault::{self, Vault};
 use serde::{Deserialize, Serialize};
 use smooth_compose::{Align, Bitmap, Painter, TextStyle};
 use smooth_core::color::{Color, Palette};
+use smooth_core::config::{Explorer, Top};
 use smooth_core::edit::TextBox;
 use smooth_core::{rect, Rect};
 use smooth_motion::Motion;
@@ -73,10 +74,13 @@ pub mod g {
     pub const PAUSE: char = '\u{F8AE}';
     pub const ENTER: char = '\u{E751}';
     pub const SIDE: char = '\u{E8A0}';
+    pub const SETTINGS: char = '\u{E713}';
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Isle {
+    /// What the next four lie on, if they are not islands.
+    Top,
     Tabs,
     Address,
     Search,
@@ -122,6 +126,7 @@ pub enum Act {
     /// Play a film or music, or stop for a while.
     Play,
     Seek,
+    Settings,
     Minimise,
     Maximise,
     Quit,
@@ -292,6 +297,8 @@ pub struct Kept {
     pub window: Option<[i32; 4]>,
     pub maximised: bool,
     pub accent: String,
+    /// The picture that colour is from, and when it was written.
+    pub wall: String,
 }
 impl Default for Kept {
     fn default() -> Self {
@@ -309,6 +316,7 @@ impl Default for Kept {
             window: None,
             maximised: false,
             accent: "#8b7cff".into(),
+            wall: String::new(),
         }
     }
 }
@@ -317,16 +325,18 @@ impl Default for Kept {
 pub struct Pics {
     have: HashMap<Key, Option<Rc<Bitmap>>>,
     asked: HashSet<Key>,
+    /// Bytes of those there are.
+    size: usize,
     /// What the painting since the last look had to do without.
     pub missed: Vec<Key>,
     work: Pictures,
 }
 impl Pics {
     pub fn new(work: Pictures) -> Pics {
-        Pics { have: HashMap::new(), asked: HashSet::new(), missed: vec![], work }
+        Pics { have: HashMap::new(), asked: HashSet::new(), size: 0, missed: vec![], work }
     }
     fn get(&mut self, e: &Entry, px: u32) -> Option<Rc<Bitmap>> {
-        let key = (format!("{}|{}", e.path.display(), e.modified), px);
+        let key = (if e.plain() { format!("*.{}", e.ext()) } else { format!("{}|{}", e.path.display(), e.modified) }, px);
         if let Some(b) = self.have.get(&key) {
             return b.clone();
         }
@@ -338,21 +348,26 @@ impl Pics {
     }
     pub fn put(&mut self, key: Key, b: Option<Rc<Bitmap>>) {
         self.asked.remove(&key);
+        self.size += b.as_ref().map_or(0, |b| b.bgra.len());
         self.have.insert(key, b);
     }
     /// Somewhere else now: what nobody waits for is not drawn, and old pictures go when there are many.
     pub fn moved_on(&mut self) {
-        const MANY: usize = 500;
+        const MANY: usize = 1000;
+        const MUCH: usize = 48 << 20;
         for k in self.work.forget() {
             self.asked.remove(&k);
         }
-        if self.have.len() > MANY {
+        if self.have.len() > MANY || self.size > MUCH {
             self.have.clear();
+            self.size = 0;
         }
     }
 }
 
 pub struct State {
+    /// Chosen in the settings of Smooth.
+    pub prefs: Explorer,
     pub tabs: Vec<Tab>,
     pub now: usize,
     pub kept: Kept,
@@ -419,7 +434,11 @@ impl State {
     }
     /// Whether a search goes further than what is listed.
     pub fn hunted(&self) -> bool {
-        !matches!(self.tab().place, Place::Gallery | Place::Note(_))
+        match self.tab().place {
+            Place::Gallery | Place::Note(_) => false,
+            Place::Home | Place::Computer => true,
+            _ => self.prefs.deep_search,
+        }
     }
     pub fn writing(&self) -> bool {
         self.page().is_some_and(|p| !p.read)
@@ -432,7 +451,7 @@ impl State {
         if self.kept.grid {
             Grid::icons(w, self.kept.icon, n)
         } else {
-            Grid::list(w, n)
+            Grid::list(w, n, self.prefs.compact)
         }
     }
     /// Whether something can be moved, renamed and deleted. Drives and the user's own main folders stay.
@@ -441,6 +460,13 @@ impl State {
     }
     pub fn loose_path(&self, p: &Path) -> bool {
         p.parent().is_some() && !self.known.iter().map(|k| &k.path).chain(&self.firm).any(|k| crate::ops::same(k, p))
+    }
+    /// A name as it shows: with its ending, or without.
+    fn shown<'e>(&self, e: &'e Entry) -> &'e str {
+        match e.name.rsplit_once('.') {
+            Some((stem, _)) if !self.prefs.endings && !e.dir && !stem.is_empty() => stem,
+            _ => &e.name,
+        }
     }
     /// How much of the files island is above the files.
     pub fn head(&self) -> f32 {
@@ -607,6 +633,10 @@ impl Board<'_, '_> {
         let again = a.cut_right(36.0);
         self.button(g::REFRESH, again, 14.0, true, Act::Refresh);
         a.cut_left(8.0);
+        if self.st.prefs.top != Top::Islands {
+            // Without an island of its own, it shows where it is.
+            self.p.fill(a, 12.0, c.well);
+        }
         self.p.fill(rect(a.x, a.y + 8.0, 1.0, a.h - 16.0), 0.0, c.line);
         a.cut_left(9.0);
         // Behind everything else: an empty place in the line, to type in.
@@ -682,7 +712,13 @@ impl Board<'_, '_> {
 
     pub fn buttons(&mut self) {
         let max = if self.st.maximised { g::RESTORE } else { g::MAX };
-        let cells = self.p.area().inset(8.0, 8.0).columns(3, 2.0);
+        let mut a = self.p.area().inset(8.0, 8.0);
+        if a.w > 130.0 {
+            let r = a.cut_left(34.0);
+            self.button(g::SETTINGS, r, 14.0, true, Act::Settings);
+            a.cut_left(4.0);
+        }
+        let cells = a.columns(3, 2.0);
         for ((glyph, act), r) in [(g::MIN, Act::Minimise), (max, Act::Maximise), (g::SHUT, Act::Quit)].into_iter().zip(cells) {
             self.p.icon(glyph, r, 10.5, self.st.pal.text);
             self.spot(r, 18.0, act);
@@ -927,7 +963,7 @@ impl Board<'_, '_> {
         let col = c.text.alpha(c.text.a * pale);
         if e.found {
             // Where it is matters as much as the rest of its name.
-            self.center(&e.name, text, 12.5, 400, col);
+            self.center(self.st.shown(e), text, 12.5, 400, col);
             let more = if e.said.is_empty() {
                 if e.under.is_empty() {
                     "in this folder"
@@ -939,7 +975,7 @@ impl Board<'_, '_> {
             };
             self.center(more, text.offset(0.0, 16.0), 11.5, 400, c.faint);
         }
-        let (first, rest) = if e.found { Default::default() } else { two_lines(&e.name, |s| self.p.measure(s, 12.5, 400) <= text.w) };
+        let (first, rest) = if e.found { Default::default() } else { two_lines(self.st.shown(e), |s| self.p.measure(s, 12.5, 400) <= text.w) };
         self.center(&first, text, 12.5, 400, col);
         self.center(&rest, text.offset(0.0, 16.0), 12.5, 400, col);
         if on {
@@ -954,9 +990,9 @@ impl Board<'_, '_> {
         let cols = Columns::new(r);
         self.picture(e, rect(r.x + 10.0, r.cy() - 10.0, 20.0, 20.0), pale, 3.0);
         let room = rect(cols.name.x, r.y, cols.name.w - 10.0, r.h);
-        self.text(&e.name, room, 13.0, 400, c.text.alpha(c.text.a * pale));
+        self.text(self.st.shown(e), room, 13.0, 400, c.text.alpha(c.text.a * pale));
         if e.found {
-            let w = self.p.measure(&e.name, 13.0, 400) + 14.0;
+            let w = self.p.measure(self.st.shown(e), 13.0, 400) + 14.0;
             if room.w > w + 40.0 {
                 let more = if e.said.is_empty() { e.under.clone() } else { format!("{}  {}", e.under, e.said) };
                 self.text(more.trim(), rect(room.x + w, r.y, room.w - w, r.h), 12.0, 400, c.faint);
@@ -1512,6 +1548,7 @@ pub fn tip(st: &State, a: &Act) -> Option<String> {
         Act::Forward => "Forward  (Alt Right)".into(),
         Act::Up => "Up one folder  (Alt Up)".into(),
         Act::Refresh => "Refresh  (F5)".into(),
+        Act::Settings => "Settings  (Ctrl ,)".into(),
         Act::Edit(Field::Search) => "Names here and in all folders below, and words in notes  (Ctrl F)".into(),
         Act::Jump => "Recent files, and everything below this folder  (Ctrl P)".into(),
         Act::NewTab => "New tab  (Ctrl T)".into(),

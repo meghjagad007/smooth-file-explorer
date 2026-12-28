@@ -384,6 +384,15 @@ impl App {
                 self.st.autostart = crate::install::autostart();
                 self.dirty |= topic::VIEW;
             }
+            Act::Folders(on) => {
+                if let Some((exe, now)) = &mut self.st.explorer {
+                    // It tells itself what goes wrong.
+                    if std::process::Command::new(&*exe).arg(if on { "--default" } else { "--no-default" }).spawn().is_ok() {
+                        *now = on;
+                    }
+                }
+                self.dirty |= topic::VIEW;
+            }
             Act::Claude(to) => {
                 let done = if to == Claude::Code { crate::install::claude_setup() } else { crate::install::claude_undo() };
                 match &done {

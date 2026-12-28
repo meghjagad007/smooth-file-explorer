@@ -1,9 +1,9 @@
-# Isles: features
+# Smooth File Explorer: features
 
 What Windows Explorer does, and notes.
 
 `[x]` works, `[~]` works in part (what is missing is named). Windows itself does everything that changes a file.
-Run it: `cargo build -p isles --profile fast`, then `target\fast\isles.exe [folder]`. How it looks: [tour.webp](tour.webp).
+Run it: `cargo build -p smooth-file-explorer --profile fast`, then `target\fast\smooth-file-explorer.exe [folder]`. How it looks: [tour.webp](tour.webp).
 
 ## 1. Browse
 - [x] Resizable window: maximise, several windows, remembers size and place
@@ -13,10 +13,11 @@ Run it: `cargo build -p isles --profile fast`, then `target\fast\isles.exe [fold
 - [x] Pins: pin and unpin files and folders, drag to reorder; they follow what is renamed or moved here
 - [x] Workspaces: files and folders from anywhere, kept together. Nothing is moved or copied, and taking something out never deletes it
 - [x] Both sides can be made wider, narrower or hidden (Ctrl+B, Alt+P)
+- [x] Settings in Smooth: top bar, rows, endings, folders first, start folder, new tabs, one click, previews, deep search
 - [~] Views: details, small to extra-large icons. Missing: list, tiles
 - [~] Sort, filter. Missing: groups, choosing and resizing columns, remembering per folder
 - [x] Live updates when files change on disk
-- [~] Hidden files. Extensions always show. Missing: check boxes
+- [~] Hidden files, name endings on or off. Missing: check boxes
 - [x] Search: names in the folder and in all below it, and words inside of notes. Home and This PC ask the index of Windows
 - [x] Ctrl+P goes to a file by a few letters: recent ones, pins, workspaces, all below this folder, and the index of Windows
 

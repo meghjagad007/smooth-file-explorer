@@ -80,6 +80,8 @@ pub enum Page {
     Bar,
     Home,
     Search,
+    /// The file explorer.
+    Explorer,
     Alerts,
     Keys,
     Ai,
@@ -88,7 +90,7 @@ pub enum Page {
     About,
 }
 impl Page {
-    pub const ALL: [Page; 11] = [Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 12] = [Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Explorer, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -225,6 +227,8 @@ pub enum Act {
     Town(Town),
     Set(Change),
     Autostart(bool),
+    /// Whether folders open in the file explorer.
+    Folders(bool),
     Claude(Claude),
     /// Ask for a new version now.
     LookForUpdate,
@@ -434,6 +438,8 @@ pub struct State {
     pub main: isize,
     pub claude_ready: bool,
     pub autostart: bool,
+    /// Where the file explorer is, and whether folders open there.
+    pub explorer: Option<(String, bool)>,
 }
 
 impl State {
@@ -514,6 +520,7 @@ impl State {
             main: 0,
             claude_ready: false,
             autostart: false,
+            explorer: None,
         }
     }
     pub fn today(&self) -> Date {

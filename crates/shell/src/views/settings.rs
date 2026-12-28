@@ -24,6 +24,7 @@ fn page(p: Page) -> (char, &'static str) {
         Page::Bar => (g::APPS, tr("Bar")),
         Page::Home => (g::HOME, tr("Home panel")),
         Page::Search => (g::SEARCH, tr("Start and search")),
+        Page::Explorer => (g::FOLDER, "File explorer"),
         Page::Alerts => (g::BELL, tr("Notifications")),
         Page::Keys => (g::KEYBOARD, tr("Shortcuts")),
         Page::Ai => (g::BOLT, tr("AI limits")),
@@ -310,6 +311,34 @@ fn rows(l: &mut List, p: Page) {
             l.toggle(tr("Show all apps"), tr("Without them only the pinned ones; search still finds everything"), cfg.search.all_apps, |c| c.search.all_apps ^= true);
             l.section(tr("Good to know"));
             l.note(tr("Type a sum to calculate it, “timer 10” to start a timer, “yt”, “gh”, “wiki” or “maps” and a few words to search there."));
+        }
+        // Words of this page that Smooth does not use elsewhere are not translated.
+        Page::Explorer => {
+            let e = &cfg.explorer;
+            l.section("Look");
+            l.pick(
+                "Top bar",
+                "Pieces of glass, one piece, or a plain bar along the window",
+                picks!(e.top, explorer.top; tr("Islands") => Top::Islands, "Joined" => Top::Joined, tr("Bar") => Top::Edge),
+            );
+            l.pick("Rows in lists", "", picks!(e.compact, explorer.compact; "Roomy" => false, "Compact" => true));
+            l.toggle("File name endings", "Such as .txt and .jpg", e.endings, |c| c.explorer.endings ^= true);
+            l.toggle("Folders first", "", e.folders_first, |c| c.explorer.folders_first ^= true);
+            l.section("Opening");
+            l.pick("A new window shows", "", picks!(e.start, explorer.start; "Last folder" => Start::Last, tr("Home") => Start::Home, "This PC" => Start::Computer));
+            l.pick("A new tab shows", "", picks!(e.same_tab, explorer.same_tab; tr("Home") => false, "Same folder" => true));
+            l.pick("Open files with", "With one click, Ctrl and a click selects", picks!(e.single_click, explorer.single_click; "Double click" => false, "One click" => true));
+            l.section("Finding and reading");
+            l.toggle("Preview files at the side", "Notes, code, text and PDF", e.previews, |c| c.explorer.previews ^= true);
+            l.toggle("Search the folders below too", "And the words inside of notes", e.deep_search, |c| c.explorer.deep_search ^= true);
+            l.section("Windows");
+            match &st.explorer {
+                Some((exe, on)) => {
+                    l.switch("Open all folders here", "From the taskbar, Win+E and other programs", *on, Act::Folders(!on));
+                    l.button("File explorer", "", tr("Open"), Act::Url(exe.clone()));
+                }
+                None => l.note("The file explorer is not installed. Start it, right-click the empty space in a folder and choose “Open all folders here”."),
+            }
         }
         Page::Alerts => {
             l.section(tr("Notifications"));

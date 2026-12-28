@@ -21,7 +21,7 @@ use smooth_compose::glass::{fade, go};
 use smooth_compose::parts::{soft_edges, Caret, Frame};
 use smooth_compose::{Backdrop, Bitmap, Gfx, Glass, GlassStyle, Layer, Shape};
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Clock, Config, Glass as Kind, MotionSpeed, MotionStyle, Theme};
+use smooth_core::config::{Clock, Config, Glass as Kind, MotionSpeed, MotionStyle, Start, Theme, Top};
 use smooth_core::edit::{Move, TextBox};
 use smooth_core::{rect, store, Rect};
 use smooth_motion::{Animated, Motion, Speed, Spring, Style};
@@ -145,6 +145,8 @@ struct Panel {
     high: f32,
     /// The heights its edges were made soft for.
     soft: Option<(f32, f32)>,
+    /// Pictures that were not there yet.
+    missed: HashSet<disk::Key>,
 }
 
 impl Panel {
@@ -169,7 +171,7 @@ impl Panel {
         root.Children()?.InsertAtTop(&scroller)?;
         root.Children()?.InsertAtTop(&bar.visual)?;
         parent.Children()?.InsertAtTop(&glass.root)?;
-        Ok(Panel { glass, root, scroller, layer, mark, hover, bar, spots: vec![], at: Rect::default(), scroll: Animated::new(0.0), high: 0.0, soft: None })
+        Ok(Panel { glass, root, scroller, layer, mark, hover, bar, spots: vec![], at: Rect::default(), scroll: Animated::new(0.0), high: 0.0, soft: None, missed: HashSet::new() })
     }
     fn spot_at(&self, x: f32, y: f32) -> Option<usize> {
         self.spots.iter().rposition(|s| s.r.contains(x, y))
@@ -260,6 +262,8 @@ pub struct App {
     held: Option<Held>,
     mouse: Option<(f32, f32)>,
     watch: Option<Watch>,
+    /// The first folder is being read already, and this watches it.
+    early: Option<Option<Watch>>,
     tickets: u64,
     /// The next listing is of a place just entered.
     fresh: bool,
@@ -273,6 +277,8 @@ pub struct App {
     insert: Frame,
     /// Where the button went down.
     pressed: (f32, f32),
+    /// And whether no key was held with it.
+    plain: bool,
     /// Places come from this side: 1 is deeper, -1 is back.
     way: f32,
     /// Places of tabs that were closed.
@@ -320,6 +326,9 @@ pub struct App {
 fn kept_file() -> PathBuf {
     util::data_dir().join("explorer.json")
 }
+fn config_file() -> PathBuf {
+    util::data_dir().join("config.toml")
+}
 fn shelf_file() -> PathBuf {
     util::data_dir().join("places.json")
 }
@@ -363,8 +372,30 @@ impl App {
     }
 
     pub fn new(win: HWND, dpi: f32, kept: Kept, at: Option<String>) -> Result<App> {
-        let gfx = Gfx::new()?;
         let link = Link::new(win);
+        let prefs = smooth_core::config::Explorer::load(&config_file());
+        let mut place = opened(whole(Place::parse(&expand(&at.unwrap_or_else(|| match prefs.start {
+            Start::Last => kept.place.clone(),
+            Start::Home => Place::Home.text(),
+            Start::Computer => Place::Computer.text(),
+        })))));
+        // Another file is shown in its folder.
+        let file = place.folder().filter(|p| !p.starts_with(r"\\") && p.is_file()).map(PathBuf::from);
+        if let Some(p) = file.as_ref().and_then(|f| f.parent()) {
+            place = Place::Folder(p.into());
+        }
+        let mut tab = Tab::new(place);
+        tab.wanted.extend(file);
+        let shelf: Shelf = store::load(&shelf_file());
+        // Files are read while the window is made.
+        let early = tab.place.note().is_none().then(|| {
+            let place = tab.place.clone();
+            let watch = place.folder().and_then(|p| Watch::new(&link, 1, p));
+            let items = place.space().and_then(|n| shelf.space(n)).map(|s| s.items.clone()).unwrap_or_default();
+            disk::list(&link, 1, place, items);
+            watch
+        });
+        let gfx = Gfx::new()?;
         let c = &gfx.compositor;
         let target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(win, false)? };
         let root = c.CreateContainerVisual()?;
@@ -373,7 +404,7 @@ impl App {
         let plain = |s: f32| GlassStyle::new(&gfx, Backdrop::Solid, dpi, s);
         let (style, lifted) = (plain(1.0)?, plain(1.0)?);
         let mut panels = vec![];
-        for i in [Isle::Tabs, Isle::Address, Isle::Search, Isle::Buttons, Isle::Side, Isle::Details, Isle::Files, Isle::Pill, Isle::Note, Isle::Name, Isle::Jump, Isle::Tip] {
+        for i in [Isle::Top, Isle::Tabs, Isle::Address, Isle::Search, Isle::Buttons, Isle::Side, Isle::Details, Isle::Files, Isle::Pill, Isle::Note, Isle::Name, Isle::Jump, Isle::Tip] {
             panels.push((i, Panel::new(&gfx, &root, &style, &pal, floats(i))?));
         }
         let host = &panels.iter().find(|p| p.0 == Isle::Files).unwrap().1;
@@ -407,14 +438,6 @@ impl App {
         let insert = Frame::new(&gfx, FAR, 0.0, pal.accent)?;
         panels.iter().find(|p| p.0 == Isle::Side).unwrap().1.scroller.Children()?.InsertAtTop(&insert.visual)?;
 
-        let mut place = opened(whole(Place::parse(&expand(&at.unwrap_or_else(|| kept.place.clone())))));
-        // Another file is shown in its folder.
-        let file = place.folder().filter(|p| !p.starts_with(r"\\") && p.is_file()).map(PathBuf::from);
-        if let Some(p) = file.as_ref().and_then(|f| f.parent()) {
-            place = Place::Folder(p.into());
-        }
-        let mut tab = Tab::new(place);
-        tab.wanted.extend(file);
         let known: Vec<Entry> = disk::known().into_iter().map(|(name, path)| Entry { name: name.into(), path, dir: true, ..Default::default() }).collect();
         let usual = known.iter().map(|k| Thing { path: k.path.clone(), dir: true }).collect();
         let pics = RefCell::new(Pics::new(Pictures::new(&link)));
@@ -426,6 +449,7 @@ impl App {
             pill_words: false,
             win: util::id(win),
             st: State {
+                prefs,
                 tabs: vec![tab],
                 now: 0,
                 kept,
@@ -445,7 +469,7 @@ impl App {
                     .collect(),
                 hover: None,
                 maximised: false,
-                shelf: store::load(&shelf_file()),
+                shelf,
                 usual,
                 lift: None,
                 slides: vec![],
@@ -479,6 +503,7 @@ impl App {
             held: None,
             mouse: None,
             watch: None,
+            early,
             tickets: 0,
             fresh: true,
             typed: (String::new(), Instant::now()),
@@ -488,6 +513,7 @@ impl App {
             grip,
             insert,
             pressed: (0.0, 0.0),
+            plain: true,
             way: 0.0,
             closed: vec![],
             menu_at: (0.0, 0.0),
@@ -548,7 +574,7 @@ impl App {
     /// Colours, glass and movement: the ones chosen in Smooth, which this belongs to.
     pub fn look(&mut self, again: bool) {
         let sys = util::system_look();
-        let cfg = std::fs::read_to_string(util::data_dir().join("config.toml")).map(|t| Config::parse(&t)).unwrap_or_default();
+        let cfg = Config::load(&config_file());
         let dark = match cfg.look.theme {
             Theme::Dark => true,
             Theme::Light => false,
@@ -593,11 +619,24 @@ impl App {
         let _ = f.hover.color(&self.gfx, pal.glow);
         let _ = f.band.color(&self.gfx, pal.accent.alpha(0.2));
         let _ = f.bar.color(&self.gfx, pal.faint.alpha(pal.faint.a * 0.6));
+        let bare = cfg.explorer.top != Top::Islands;
+        for i in [Isle::Tabs, Isle::Address, Isle::Search, Isle::Buttons] {
+            let _ = self.panel(i).glass.bare(bare);
+        }
+        let was = std::mem::replace(&mut self.st.prefs, cfg.explorer);
+        for t in &mut self.st.tabs {
+            t.mixed = !self.st.prefs.folders_first;
+        }
+        if again && was != self.st.prefs {
+            self.arrange();
+            self.want_peek();
+            self.hunt_soon();
+        }
         self.close_menu();
         self.all_dirty();
         self.relay = true;
         if accent.is_none() && (!again || !self.st.kept.accent.is_empty()) {
-            disk::accent(&self.link, util::cursor());
+            disk::accent(&self.link, util::cursor(), self.st.kept.wall.clone());
         }
     }
     pub fn scaled(&mut self, dpi: f32) {
@@ -639,12 +678,16 @@ impl App {
         if let Some(p) = place.note() {
             self.open_note(p.into(), ticket);
         } else {
-            self.watch = place.folder().and_then(|p| Watch::new(&self.link, ticket, p));
-            let items = place.space().and_then(|n| self.st.shelf.space(n)).map(|s| s.items.clone()).unwrap_or_default();
-            disk::list(&self.link, ticket, place, items);
+            if let Some(w) = self.early.take() {
+                self.watch = w;
+            } else {
+                self.watch = place.folder().and_then(|p| Watch::new(&self.link, ticket, p));
+                let items = place.space().and_then(|n| self.st.shelf.space(n)).map(|s| s.items.clone()).unwrap_or_default();
+                disk::list(&self.link, ticket, place, items);
+            }
         }
         self.st.clock = util::local_now();
-        let title = format!("{} - Isles", self.st.tab().place.title());
+        let title = format!("{} - Smooth File Explorer", self.st.tab().place.title());
         if title != self.title {
             self.title = title.clone();
             self.cmds.push(Cmd::Title(title));
@@ -690,7 +733,7 @@ impl App {
     }
     fn open_tab(&mut self, p: Place, show: bool) {
         self.remember_scroll();
-        self.st.tabs.insert(self.st.now + 1, Tab::new(p));
+        self.st.tabs.insert(self.st.now + 1, Tab { mixed: !self.st.prefs.folders_first, ..Tab::new(p) });
         self.relay = true;
         self.dirty.insert(Isle::Tabs);
         if show {
@@ -771,17 +814,19 @@ impl App {
                     for t in self.files.tiles.values_mut().filter(|t| t.missed.contains(&key)) {
                         t.stale = true;
                     }
-                    self.dirty.extend([Isle::Side, Isle::Details, Isle::Tabs, Isle::Address]);
+                    self.dirty.extend(self.panels.iter().filter(|p| p.1.missed.contains(&key)).map(|p| p.0));
                 }
                 Msg::Drives(d) => {
                     self.st.drives = d;
                     self.dirty.insert(Isle::Side);
                 }
-                Msg::Accent(Some(c)) if c.hex() != self.st.kept.accent => {
-                    self.st.kept.accent = c.hex();
-                    self.look(true);
+                Msg::Accent(c, from) => {
+                    self.st.kept.wall = from;
+                    if let Some(c) = c.filter(|c| c.hex() != self.st.kept.accent) {
+                        self.st.kept.accent = c.hex();
+                        self.look(true);
+                    }
                 }
-                Msg::Accent(_) => {}
                 Msg::Done(o) => self.done(o),
                 Msg::Player(path, made) => self.player_came(path, made),
                 Msg::Peek(path, modified, seen) => {
@@ -951,8 +996,9 @@ impl App {
     fn lay(&mut self) {
         // Under a hand everything stays under the hand.
         let spring = self.st.motion.panel().filter(|_| self.placed && !matches!(self.down, Some(Down::Grip(..))));
-        let n = isles(self.size.0 as f32 / self.k, self.size.1 as f32 / self.k, self.st.tabs.len(), self.st.sides());
+        let n = isles(self.size.0 as f32 / self.k, self.size.1 as f32 / self.k, self.st.tabs.len(), self.st.sides(), self.st.prefs.top);
         for (i, r) in [
+            (Isle::Top, n.top),
             (Isle::Tabs, Some(n.tabs)),
             (Isle::Address, Some(n.address)),
             (Isle::Search, Some(n.search)),
@@ -1046,7 +1092,7 @@ impl App {
         self.lay_note();
     }
     fn settle(&mut self, i: Isle, r: Option<Rect>, on: Option<Spring>) {
-        let (k, motion) = (self.k, self.st.motion);
+        let (k, motion, flat) = (self.k, self.st.motion, i == Isle::Top && self.st.prefs.top == Top::Edge);
         let p = self.panel_mut(i);
         let Some(r) = r else {
             if p.glass.visible() {
@@ -1060,7 +1106,9 @@ impl App {
         let shown = p.glass.visible();
         let resized = p.at.w != r.w || p.at.h != r.h;
         p.at = r;
-        let radius = if matches!(i, Isle::Tabs | Isle::Address | Isle::Search | Isle::Buttons | Isle::Pill | Isle::Note) {
+        let radius = if flat {
+            0.0
+        } else if matches!(i, Isle::Top | Isle::Tabs | Isle::Address | Isle::Search | Isle::Buttons | Isle::Pill | Isle::Note) {
             r.h / 2.0
         } else if matches!(i, Isle::Name | Isle::Tip) {
             12.0
@@ -1092,6 +1140,7 @@ impl App {
         self.panel(i).layer.paint(at.w, h, self.k, |p| {
             let mut b = Board::new(p, &self.st);
             match i {
+                Isle::Top => {}
                 Isle::Tabs => b.tabs(),
                 Isle::Address => b.address(),
                 Isle::Search => b.search(),
@@ -1115,7 +1164,8 @@ impl App {
                 return self.paint(i);
             }
         }
-        self.st.pics.borrow_mut().missed.clear();
+        let missed = self.st.pics.borrow_mut().missed.drain(..).collect();
+        self.panel_mut(i).missed = missed;
         self.panel_mut(i).spots = spots;
         if i == Isle::Side {
             self.rows = rows;
@@ -1286,7 +1336,7 @@ impl App {
             return Hit::Client;
         }
         match self.island(x, y) {
-            None | Some((Isle::Tabs | Isle::Address | Isle::Search | Isle::Buttons, None)) => Hit::Caption,
+            None | Some((Isle::Top | Isle::Tabs | Isle::Address | Isle::Search | Isle::Buttons, None)) => Hit::Caption,
             Some((i, Some(n))) if self.panel(i).spots[n].act == Act::Maximise => Hit::Maximise,
             _ => Hit::Client,
         }
@@ -1469,6 +1519,7 @@ impl App {
             return self.close_menu();
         }
         self.pressed = (x, y);
+        self.plain = !m.ctrl && !m.shift;
         self.hide_tip();
         if let Some(i) = self.grip_at(x, y) {
             self.leave_typing();
@@ -1535,7 +1586,12 @@ impl App {
             return;
         }
         match self.file_at(x, y) {
-            Some(_) if twice && !m.ctrl && !m.shift => self.act(Act::Open),
+            Some(_) if twice && !m.ctrl && !m.shift => {
+                // With one click it is open already.
+                if !self.st.prefs.single_click {
+                    self.act(Act::Open)
+                }
+            }
             Some(f) => {
                 // All that is selected may be about to go somewhere.
                 let late = self.st.tab().sel.contains(&f) && !m.shift;
@@ -1569,9 +1625,14 @@ impl App {
                     self.act(act);
                 }
             }
-            Some(Down::Item(f, _, Some(m))) if self.st.tab().item(f).is_some() => {
-                self.tab_mut().click(f, m);
-                self.chosen();
+            Some(Down::Item(f, _, late)) if self.st.tab().item(f).is_some() => {
+                if let Some(m) = late {
+                    self.tab_mut().click(f, m);
+                    self.chosen();
+                }
+                if self.st.prefs.single_click && self.plain {
+                    self.act(Act::Open);
+                }
             }
             Some(Down::Band(..)) => _ = self.files.band.hide(self.st.motion.content_out()),
             Some(Down::Grip(..)) => self.show_grip(None, false),
@@ -1778,6 +1839,10 @@ impl App {
             }
         }
     }
+    /// Give back what was kept to be fast.
+    pub fn calm(&self) {
+        self.gfx.trim();
+    }
     pub fn idle(&self) -> bool {
         self.busy == 0
     }
@@ -1869,6 +1934,7 @@ impl App {
                 v.extend([item(g::REFRESH, "Refresh", "F5", Act::Refresh), other]);
                 v.push(item(if k.hidden { g::CHECK } else { g::EYE }, "Show hidden files", "Ctrl H", Act::Hidden));
                 v.push(item(if system::is_default() { g::CHECK } else { ' ' }, "Open all folders here", "", Act::Default));
+                v.push(item(g::SETTINGS, "Settings", "Ctrl ,", Act::Settings));
                 if self.st.tab().place.folder().is_some() {
                     v.extend([line(), item(g::REVEAL, "Open in Windows Explorer", "", Act::Reveal), item(g::INFO, "Properties", "Alt Enter", Act::Properties)]);
                 }
@@ -1943,7 +2009,12 @@ impl App {
                 }
             }
             Act::CloseTab(i) => self.close_tab(i),
-            Act::NewTab => self.open_tab(Place::Home, true),
+            Act::NewTab => self.open_tab(if self.st.prefs.same_tab { self.st.tab().place.clone() } else { Place::Home }, true),
+            Act::Settings => {
+                if !smooth_platform::bridge::show_settings() {
+                    self.say("The settings are in Smooth, which is not running".into(), false);
+                }
+            }
             Act::Back => self.travel(true),
             Act::Forward => self.travel(false),
             Act::Up => {
@@ -2346,6 +2417,7 @@ impl App {
         // What works everywhere.
         match k {
             VK_F5 => return self.did(Act::Refresh),
+            VK_OEM_COMMA if m.ctrl && !m.alt => return self.did(Act::Settings),
             VK_F4 if !m.alt => return self.did(Act::Edit(Field::Address)),
             VK_F3 => return self.did(Act::Edit(Field::Search)),
             VK_LEFT if m.alt => return self.did(Act::Back),

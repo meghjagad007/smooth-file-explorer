@@ -57,6 +57,14 @@ choice!(Clock { Auto, H24, H12 });
 choice!(Units { Celsius, Fahrenheit });
 choice!(Size { Normal, Small, Large, Larger });
 choice!(Engine { Google, DuckDuckGo, Bing, Brave });
+choice!(
+    /// The top of the file explorer: islands of their own, all of them on one, or a bar along the edge of the window.
+    Top { Islands, Joined, Edge }
+);
+choice!(
+    /// Where a new window of the file explorer starts.
+    Start { Last, Home, Computer }
+);
 
 impl Size {
     pub fn factor(self) -> f32 {
@@ -142,6 +150,64 @@ pub struct Config {
     pub games: Games,
     pub feeds: Feeds,
     pub ai: Ai,
+    /// In a file of its own, since a Smooth that does not know the file explorer drops what it does not know.
+    #[serde(skip)]
+    pub explorer: Explorer,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Explorer {
+    pub top: Top,
+    pub start: Start,
+    /// A new tab shows the folder one is in, and not Home.
+    pub same_tab: bool,
+    pub single_click: bool,
+    /// Lower rows in lists.
+    pub compact: bool,
+    /// Show `.txt` and the like.
+    pub endings: bool,
+    pub folders_first: bool,
+    /// Read notes, code and documents in the details.
+    pub previews: bool,
+    /// Search below a folder too, and inside of notes.
+    pub deep_search: bool,
+}
+impl Default for Explorer {
+    fn default() -> Self {
+        Self { top: Top::Islands, start: Start::Last, same_tab: false, single_click: false, compact: false, endings: true, folders_first: true, previews: true, deep_search: true }
+    }
+}
+impl Explorer {
+    /// Next to the settings of Smooth.
+    fn file(config: &Path) -> std::path::PathBuf {
+        config.with_file_name("explorer.toml")
+    }
+    pub fn load(config: &Path) -> Explorer {
+        let text = crate::store::read(&Self::file(config)).unwrap_or_default();
+        text.parse().map(|t| section(&toml::Table::from_iter([("explorer".into(), toml::Value::Table(t))]), "explorer")).unwrap_or_default()
+    }
+    pub fn save(&self, config: &Path) -> std::io::Result<()> {
+        let text = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
+        crate::store::write_atomic(&Self::file(config), text.as_bytes())
+    }
+}
+/// What is under a name. One bad value must not throw away the others.
+fn section<T: for<'a> Deserialize<'a> + Default + Serialize>(t: &toml::Table, k: &str) -> T {
+    let Some(v) = t.get(k) else { return T::default() };
+    if let Ok(x) = v.clone().try_into() {
+        return x;
+    }
+    // Drop the keys that do not parse, keep the rest.
+    let mut good = toml::Table::new();
+    for (key, val) in v.as_table().into_iter().flatten() {
+        let mut one = toml::Table::new();
+        one.insert(key.clone(), val.clone());
+        if toml::Value::Table(one).try_into::<T>().is_ok() {
+            good.insert(key.clone(), val.clone());
+        }
+    }
+    toml::Value::Table(good).try_into().unwrap_or_default()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -408,22 +474,6 @@ impl Config {
     /// One bad value must not throw away the whole file, so each section is read on its own.
     pub fn parse(text: &str) -> Config {
         let Ok(t) = text.parse::<toml::Table>() else { return Config::default() };
-        fn section<T: for<'a> Deserialize<'a> + Default + Serialize>(t: &toml::Table, k: &str) -> T {
-            let Some(v) = t.get(k) else { return T::default() };
-            if let Ok(x) = v.clone().try_into() {
-                return x;
-            }
-            // Drop the keys that do not parse, keep the rest.
-            let mut good = toml::Table::new();
-            for (key, val) in v.as_table().into_iter().flatten() {
-                let mut one = toml::Table::new();
-                one.insert(key.clone(), val.clone());
-                if toml::Value::Table(one).try_into::<T>().is_ok() {
-                    good.insert(key.clone(), val.clone());
-                }
-            }
-            toml::Value::Table(good).try_into().unwrap_or_default()
-        }
         let mut c = Config {
             general: section(&t, "general"),
             look: section(&t, "look"),
@@ -435,6 +485,7 @@ impl Config {
             games: section(&t, "games"),
             feeds: section(&t, "feeds"),
             ai: section(&t, "ai"),
+            explorer: Explorer::default(),
         };
         c.repair();
         c
@@ -464,16 +515,17 @@ impl Config {
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
     }
     pub fn load(path: &Path) -> Config {
-        let Some(t) = crate::store::read(path) else { return Config::default() };
+        let Some(t) = crate::store::read(path) else { return Config { explorer: Explorer::load(path), ..Config::default() } };
         if t.parse::<toml::Table>().is_err() {
             // A slip made by hand would otherwise be lost for good with the next change.
             let _ = std::fs::copy(path, path.with_extension("broken.toml"));
         }
-        Config::parse(&t)
+        Config { explorer: Explorer::load(path), ..Config::parse(&t) }
     }
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let text = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
-        crate::store::write_atomic(path, text.as_bytes())
+        crate::store::write_atomic(path, text.as_bytes())?;
+        self.explorer.save(path)
     }
 }
 
@@ -542,6 +594,21 @@ mod tests {
     fn limits_count_down_unless_told_otherwise() {
         let ai = |s: &str| Config::parse(s).ai;
         assert_eq!((ai("").shown(0.25), ai("[ai]\ncount = \"used\"\n").shown(0.25)), (0.75, 0.25));
+    }
+    #[test]
+    fn the_explorer_has_a_file_of_its_own() {
+        let dir = std::env::temp_dir().join(format!("smooth-explorer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.toml");
+        assert_eq!(Config::load(&p).explorer, Explorer::default());
+        let mut c = Config::default();
+        (c.explorer.top, c.explorer.endings) = (Top::Edge, false);
+        c.save(&p).unwrap();
+        assert!(!std::fs::read_to_string(&p).unwrap().contains("explorer"));
+        assert_eq!(Config::load(&p), c);
+        std::fs::write(dir.join("explorer.toml"), "top = \"joined\"\nstart = \"moon\"\n").unwrap();
+        assert_eq!(Explorer::load(&p), Explorer { top: Top::Joined, ..Default::default() });
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn a_broken_file_is_kept() {
