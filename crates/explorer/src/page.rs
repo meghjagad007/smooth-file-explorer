@@ -11,6 +11,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 const PAD: f32 = 28.0;
+const NEXT: f32 = 18.0;
 /// Longer lines are hard to read.
 const WIDEST: f32 = 760.0;
 const PICTURE: f32 = 260.0;
@@ -80,7 +81,11 @@ impl Page {
     }
     /// To be read next to the files.
     pub fn beside(note: Note) -> Page {
-        Page { read: true, pad: 18.0, ..Page::new(note) }
+        Page { read: true, pad: NEXT, ..Page::new(note) }
+    }
+    /// Next to the files there is less room around it.
+    pub fn narrow(&mut self, on: bool) {
+        self.pad = if on { NEXT } else { PAD };
     }
     pub fn lay(&mut self, sh: &Shared, width: f32, path: &Path) {
         let w = (width - 2.0 * self.pad).clamp(120.0, WIDEST);

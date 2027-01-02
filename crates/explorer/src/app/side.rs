@@ -1,9 +1,6 @@
 //! The islands at the sides: how wide they are, what is pinned, workspaces, and a note read next to the files.
 use super::*;
 
-/// Where a note begins that is read next to the files.
-const PEEK: f32 = 84.0;
-
 impl App {
     // ---- how wide ----
 
@@ -550,6 +547,13 @@ impl App {
     }
     /// The menu of what is selected, or of the folder.
     pub(super) fn menu_by_key(&mut self) -> bool {
+        if let Some(p) = self.st.paper().filter(|_| self.st.beside.is_some()) {
+            let (d, (x, y, h)) = (self.panel(Isle::Details), p.spot(p.note.caret));
+            let y = (d.at.y + PEEK + y + h - d.scroll.target()).clamp(d.at.y + 1.0, d.at.bottom() - 1.0);
+            let x = d.at.x + p.x + x;
+            self.context((x * self.k) as i32, (y * self.k) as i32);
+            return true;
+        }
         let v = self.view();
         let at = self.st.tab().focus.filter(|f| self.st.tab().sel.contains(f) && self.st.page().is_none());
         let (x, y) = match at {
@@ -569,6 +573,7 @@ impl App {
     /// Look into the file that is selected, if there is one and somebody can see it.
     pub(super) fn want_peek(&mut self) {
         self.quiet();
+        self.renew_beside();
         let t = self.st.tab();
         let sel = t.selected();
         let one = match sel[..] {
@@ -590,6 +595,9 @@ impl App {
         self.st.peek = Some(Peek { path, modified, body, cut, stale, y: PEEK });
     }
     pub(super) fn lay_peek(&mut self) {
+        if self.st.beside.is_some() {
+            return self.lay_beside();
+        }
         let w = self.panel(Isle::Details).at.w;
         let sh = self.gfx.shared.clone();
         match &mut self.st.peek {
@@ -599,13 +607,30 @@ impl App {
         }
     }
     pub(super) fn on_peek(&self, x: f32, y: f32) -> Option<On> {
+        let (x, y) = self.panel(Isle::Details).inside(x, y);
+        if let Some(p) = self.st.paper().filter(|_| self.st.beside.is_some()) {
+            return (y >= PEEK && y < PEEK + p.high).then(|| p.on(x - p.x, y - PEEK));
+        }
         let k = self.st.peek.as_ref()?;
         let Some(Ok(Body::Note(p))) = &k.body else { return None };
-        let (x, y) = self.panel(Isle::Details).inside(x, y);
         (y >= k.y && y < k.y + p.high).then(|| p.on(x - p.x, y - k.y))
+    }
+    fn write_beside(&mut self, at: Pos) {
+        self.begin_beside(Some(at));
+        if self.st.beside.is_some() {
+            self.down = Some(Down::Page);
+        }
     }
     pub(super) fn press_peek(&mut self, x: f32, y: f32, twice: bool) {
         let Some(on) = self.on_peek(x, y) else {
+            // Below a short note is where somebody goes on writing.
+            let low = self.panel(Isle::Details).inside(x, y).1;
+            if let Some(Peek { body: Some(Ok(Body::Note(p))), cut: false, .. }) = &self.st.peek {
+                if low >= PEEK {
+                    let end = p.note.last();
+                    return self.write_beside(end);
+                }
+            }
             // Everything else in there is only to be seen.
             if twice && self.st.peek.is_some() {
                 self.act(Act::Open);
@@ -629,8 +654,8 @@ impl App {
                 self.say(format!("There is no note \"{n}\" yet. Open this one to make it"), false);
             }
             On::Link(to, _) => self.follow(to, path, false),
-            On::Text(_) if twice => self.act(Act::Open),
-            On::Text(_) => {}
+            // A click into the words is where the caret goes.
+            On::Text(at) => self.write_beside(at),
         }
     }
 }
