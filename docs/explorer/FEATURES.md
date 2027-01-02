@@ -15,7 +15,7 @@ Run it: `cargo build -p smooth-file-explorer --profile fast`, then `target\fast\
 - [x] Both sides can be made wider, narrower or hidden (Ctrl+B, Alt+P)
 - [x] Settings in Smooth: top bar, rows, endings, folders first, start folder, new tabs, one click, previews, deep search
 - [~] Views: details, small to extra-large icons. Missing: list, tiles
-- [~] Sort, filter. Missing: groups, choosing and resizing columns, remembering per folder
+- [~] Sort, filter. The next window sorts the same way. Missing: groups, choosing and resizing columns, remembering per folder
 - [x] Live updates when files change on disk
 - [~] Hidden files, name endings on or off. Missing: check boxes
 - [x] Search: names in the folder and in all below it, and words inside of notes. Home and This PC ask the index of Windows
@@ -23,19 +23,20 @@ Run it: `cargo build -p smooth-file-explorer --profile fast`, then `target\fast\
 
 ## 2. Look at files
 - [~] Icons and thumbnails. Missing: OneDrive status marks
-- [x] A note selected with one click reads in the details: tick its tasks, follow its links
+- [x] A note selected with one click reads in the details: tick its tasks, follow its links, and click its words (or press Ctrl+E) to write there
 - [~] Preview with one click: images, text and code in colour, the first pages of a PDF, video and sound that play in the details. Missing: Office files, zooming into images
 - [x] Files that are only online are not fetched for a preview
 - [x] Details pane and Properties
 
 ## 3. Act on files
-- [~] Multi-select: Ctrl, Shift, drag a box, select all. Missing: invert
-- [~] Cut, copy, paste, inline rename, new folder; duplicate by pasting into the same folder. Missing: batch rename, new file
+- [x] Multi-select: Ctrl, Shift, drag a box, select all, invert (Ctrl+Shift+A)
+- [~] Cut, copy, paste, inline rename, new folder, new text file; duplicate by pasting into the same folder. Missing: batch rename
 - [~] Delete to Recycle Bin; undo for all of these, never touching what was there before. Missing: permanent delete, redo
 - [~] Copy progress, pause, cancel, name conflicts, administrator prompts: the dialogs Windows has. Missing: our own look, and trying each of them
 - [~] Drag and drop between folders, tabs, the sidebar, the path and other programs; Ctrl copies, Shift moves. Missing: the menu of the right button, links, things that are no files yet (mail attachments)
 - [~] Right-click menu, also by keyboard. Missing: entries other programs add
-- [~] Copy as path. Missing: open with, share, shortcuts, ZIP and extract
+- [x] Pack into a ZIP file; unpack ZIP, 7z, RAR and TAR into a new folder. What came from the internet still says so afterwards
+- [~] Copy as path, open with, open in Terminal. Missing: share, shortcuts
 - [ ] Map network drives, eject, format; restore and empty Recycle Bin
 
 ## 4. Belong to the system

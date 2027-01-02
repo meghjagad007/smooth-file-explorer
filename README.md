@@ -1,9 +1,11 @@
-<p align="center"><img src="docs/explorer/tour.webp" width="100%" alt="A tour: a picture in the details, a new folder, the filter, the list, a note with tasks and links"></p>
+<p align="center"><img src="docs/explorer/tour.webp" width="100%" alt="A tour: a picture in the details, a new folder, the filter, the list, a note written in the details"></p>
 
 # Smooth File Explorer
 
 My own version of [Smooth](https://github.com/fursonek/smooth) with a file explorer for Windows 11 in it, set up the way I like it.
 Smooth is a taskbar, launcher and Alt+Tab made of glass. I liked it so much that I wanted my files to look and feel the same, with Markdown notes on top.
+
+**Up to date with Smooth 0.7.2**, its latest version, as of January 2027. What that brought is in [Smooth's changelog](CHANGELOG.md), and what is new in the explorer in [its own](docs/explorer/CHANGELOG.md).
 
 It is small and quick, like Smooth: one file of 2.4 MB, a window in about an eighth of a second, 30 to 70 MB of memory, and no work for the processor while nothing happens.
 Measured on my PC, from starting the program until its window shows.
@@ -20,18 +22,23 @@ Measured on my PC, from starting the program until its window shows.
 | 6 | **Markdown editor**: live formatting, tasks, pictures, autosave | ✅ Done |
 | 7 | **Linked notes**: `[[links]]`, backlinks, outline | ✅ Done |
 | 8 | **Workspaces and pins**: keep files and folders from anywhere together at the side | ✅ Done |
-| 9 | **Read a note with one click**: it shows in the details, tasks can be ticked there | ✅ Done |
+| 9 | **Read and write a note with one click**: it shows in the details, and a click on its words starts writing there | ✅ Done |
 | 10 | **Search**: whole folders, Ctrl+P to jump to any file | ✅ Done |
 | 11 | **Previews**: images, text, code, PDF, video, sound in the details pane | ✅ Done |
 | 12 | **Settings** in Smooth's own settings window: top bar as islands or a plain bar, rows, one click, start folder and more | ✅ Done |
-| 13 | **Tags and graph** of all notes | ⬜ Planned |
-| 14 | **The rest of Explorer**: ZIP, open with, network drives, Recycle Bin view | ⬜ Planned |
+| 13 | **ZIP files, Open with, Terminal**, new text files | ✅ Done |
+| 14 | **Tags and graph** of all notes | ⬜ Planned |
+| 15 | **The rest of Explorer**: network drives, Recycle Bin view | ⬜ Planned |
 
 Every detail, including what is still missing in the finished parts: [FEATURES.md](docs/explorer/FEATURES.md).
 
 ## Pictures
 
 <p align="center"><img src="docs/explorer/files.webp" width="100%" alt="Files: thumbnails, details and what can be done with a selection"></p>
+
+Select a note and click its words to write in it, right there. It is saved as you type, and the arrows at the top open it in full:
+
+<p align="center"><img src="docs/explorer/beside.webp" width="100%" alt="Writing a note in the details: a sentence, a ticked task and a new one, then the next note"></p>
 
 A workspace keeps files and folders from different places together. Drag them in and open it; nothing is moved or copied:
 
@@ -65,7 +72,7 @@ The program is real; the files, drives and wallpapers are made up. The wallpaper
 ## Run it
 
 Download `smooth-file-explorer.exe` from the [releases](https://github.com/meghjagad007/smooth-file-explorer/releases) and start it. It needs Windows 11 and works on its own.
-The `smooth.exe` next to it is Smooth 0.6.0 with the page for the file explorer in its settings. Smooth from its own releases works too, without that page.
+The `smooth.exe` next to it is the Smooth it was built with, with the page for the file explorer in its settings. Smooth from its own releases works too, without that page.
 It is not signed, so Windows may warn the first time; `SHA256SUMS.txt` has its checksum. What is new: [CHANGELOG.md](docs/explorer/CHANGELOG.md).
 
 To build it yourself you need [Rust](https://rustup.rs) and the Visual Studio C++ build tools.
@@ -84,7 +91,7 @@ It is set for your user only. Open and save dialogs, programs that start `explor
 ## Credit
 
 This is a changed version of **[Smooth](https://github.com/fursonek/smooth)** by [fursonek](https://github.com/fursonek)
-and [its contributors](https://github.com/fursonek/smooth/graphs/contributors), taken at version 0.6.0 in December 2026.
+and [its contributors](https://github.com/fursonek/smooth/graphs/contributors), first taken at version 0.6.0 in December 2026 and now at **version 0.7.2**.
 The glass, the movement, the drawing and the Windows groundwork are theirs, and their whole history is kept here.
 What I added is the explorer in [`crates/explorer`](crates/explorer), its page in Smooth's settings, and small additions in `crates/compose`, `crates/core` and `crates/platform`.
 Smooth's own introduction is in [SMOOTH.md](SMOOTH.md). If you like the look, get Smooth and star it.
