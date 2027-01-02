@@ -56,6 +56,10 @@ pub mod g {
     pub const RENAME: char = '\u{E8AC}';
     pub const DELETE: char = '\u{E74D}';
     pub const UNDO: char = '\u{E7A7}';
+    pub const NEW_FILE: char = '\u{E7C3}';
+    pub const ZIP: char = '\u{F012}';
+    pub const MORE: char = '\u{E7AC}';
+    pub const TERMINAL: char = '\u{E756}';
     pub const NEW_FOLDER: char = '\u{E8F4}';
     pub const MIN: char = '\u{E921}';
     pub const MAX: char = '\u{E922}';
@@ -64,6 +68,8 @@ pub mod g {
     pub const NOTE: char = '\u{E70B}';
     pub const BOLD: char = '\u{E8DD}';
     pub const ITALIC: char = '\u{E8DB}';
+    pub const EDIT: char = '\u{E70F}';
+    pub const WIDER: char = '\u{E740}';
     pub const TASK: char = '\u{E73A}';
     pub const CODE: char = '\u{E943}';
     pub const PIN: char = '\u{E718}';
@@ -143,6 +149,12 @@ pub enum Act {
     Rename,
     Delete,
     NewFolder,
+    NewFile,
+    /// Into a ZIP file, or out of an archive.
+    Zip,
+    Unzip,
+    OpenWith,
+    Terminal,
     Undo,
     CopyPath,
     Reveal,
@@ -154,6 +166,8 @@ pub enum Act {
     Around(&'static str),
     NoteLink,
     Task,
+    /// Write the note that is read in the details, or be done with it.
+    Beside,
     SelectAll,
     /// To a line of a note.
     Line(usize),
@@ -320,6 +334,16 @@ impl Default for Kept {
         }
     }
 }
+impl Kept {
+    /// Take over how files are shown, and nothing else.
+    pub fn take_view(&mut self, from: &Kept) {
+        *self = Kept { place: self.place.clone(), window: self.window, maximised: self.maximised, accent: self.accent.clone(), wall: self.wall.clone(), ..from.clone() };
+    }
+    pub fn same_view(&self, other: &Kept) -> bool {
+        let of = |k: &Kept| (k.grid, k.icon, k.details, k.side, k.side_width, k.details_width, k.hidden, k.sort, k.down);
+        of(self) == of(other)
+    }
+}
 
 /// The pictures there are, and those somebody has been asked to draw.
 pub struct Pics {
@@ -393,6 +417,8 @@ pub struct State {
     pub lift: Option<Lift>,
     pub slides: Vec<Slide>,
     pub peek: Option<Peek>,
+    /// The note that is written in the details, with the keyboard in it.
+    pub beside: Option<PathBuf>,
     pub tip: Option<String>,
     pub jump: Option<Jump>,
     pub film: Option<Film>,
@@ -405,6 +431,13 @@ impl State {
     /// The note in front.
     pub fn page(&self) -> Option<&Page> {
         self.pages.get(self.tab().place.note()?)
+    }
+    /// The note the keyboard writes into: in the details, or in front.
+    pub fn in_hand(&self) -> Option<&Path> {
+        self.beside.as_deref().or(self.tab().place.note())
+    }
+    pub fn paper(&self) -> Option<&Page> {
+        self.pages.get(self.in_hand()?)
     }
     pub fn pins(&self) -> &[Thing] {
         self.shelf.pins.as_deref().unwrap_or(&self.usual)
@@ -591,6 +624,11 @@ impl Board<'_, '_> {
             }
             spots[2 * i] = Spot { r, act: Act::Tab(i), glow: 19.0 };
             let cross = on && r.w > 62.0 || matches!(self.st.hover, Some((Isle::Tabs, s)) if s / 2 == i) && r.w > 90.0;
+            if r.w < 62.0 {
+                // No room for words.
+                self.place_icon(&t.place, r.center(18.0, 18.0));
+                continue;
+            }
             let mut text = rect(r.x + 12.0, r.y, r.w - 20.0, r.h);
             if r.w > 84.0 {
                 let icon = text.cut_left(24.0);
@@ -1041,6 +1079,9 @@ impl Board<'_, '_> {
     pub fn details(&mut self) -> f32 {
         let (c, st, t) = (self.st.pal, self.st, self.st.tab());
         let mut a = self.p.area().inset(18.0, 0.0);
+        if let Some((p, path)) = st.paper().zip(st.beside.as_deref()) {
+            return self.beside(p, path, a);
+        }
         if let Some((p, path)) = st.page().zip(t.place.note()) {
             self.note_details(p, path, a);
             return 0.0;
@@ -1174,16 +1215,49 @@ impl Board<'_, '_> {
         self.p.circle(line.x + done, line.cy(), 5.5, c.accent);
         self.spot(rect(line.x, a.y, line.w, a.h), 0.0, Act::Seek);
     }
+    /// A note to be written next to the files.
+    fn beside(&mut self, p: &Page, path: &Path, mut a: Rect) -> f32 {
+        let c = self.st.pal;
+        a.cut_top(14.0);
+        let mut top = a.cut_top(34.0);
+        let done = top.cut_right(66.0);
+        self.p.fill(done, 12.0, c.accent);
+        self.center("Done", done, 13.0, 600, c.on_accent);
+        self.spot(done, 12.0, Act::Beside);
+        top.cut_right(4.0);
+        let r = top.cut_right(34.0);
+        self.button(g::WIDER, r, 14.0, true, Act::Open);
+        top.cut_right(8.0);
+        self.text(&vault::name(path), top, 17.0, 600, c.text);
+        let mut r = a.cut_top(26.0);
+        for (glyph, act) in [(g::TASK, Act::Task), (g::LINK, Act::NoteLink), (g::CODE, Act::Around("`")), (g::ITALIC, Act::Around("*")), (g::BOLD, Act::Around("**"))] {
+            let b = r.cut_right(26.0);
+            self.p.icon(glyph, b, 12.5, c.dim);
+            self.spot(b, 8.0, act);
+        }
+        let (say, col) = saved(p, c);
+        self.text(say, r, 12.5, 400, col);
+        a.cut_top(6.0);
+        let r = a.cut_top(1.0);
+        self.p.fill(r, 0.0, c.line);
+        self.page_of(p, path, -PEEK, p.high);
+        PEEK + p.high + BELOW
+    }
     /// A file to be read next to the files.
     fn peek(&mut self, k: &Peek, e: &Entry, mut a: Rect) -> f32 {
         let (c, st) = (self.st.pal, self.st);
         a.cut_top(14.0);
         let mut top = a.cut_top(34.0);
-        let open = top.cut_right(74.0);
+        let open = top.cut_right(66.0);
         self.p.fill(open, 12.0, c.accent.alpha(if c.dark { 0.24 } else { 0.16 }));
         self.center("Open", open, 13.0, 600, c.text);
         self.spot(open, 12.0, Act::Open);
-        top.cut_right(10.0);
+        if matches!(k.body, Some(Ok(Body::Note(_)))) {
+            top.cut_right(4.0);
+            let r = top.cut_right(34.0);
+            self.button(g::EDIT, r, 14.0, true, Act::Beside);
+        }
+        top.cut_right(8.0);
         let name = if matches!(k.body, Some(Ok(Body::Note(_)))) { vault::name(&e.path) } else { e.name.clone() };
         self.text(&name, top, 17.0, 600, c.text);
         let r = a.cut_top(22.0);
@@ -1359,14 +1433,8 @@ impl Board<'_, '_> {
         self.spot(rect(r.x - 8.0, 11.0, r.w + 16.0, 34.0), 10.0, Act::Rename);
         a.cut_left(14.0);
         if let Some(p) = st.page() {
-            let say = if p.stuck {
-                "Not saved"
-            } else if p.note.changed() {
-                "Writing"
-            } else {
-                "Saved"
-            };
-            self.text(say, rect(a.x, a.y + 2.0, a.w, a.h), 12.5, 400, if p.stuck { c.bad } else { c.faint });
+            let (say, col) = saved(p, c);
+            self.text(say, rect(a.x, a.y + 2.0, a.w, a.h), 12.5, 400, col);
         }
     }
     /// What lies between two heights of a note. The painter's origin is at `top`.
@@ -1533,6 +1601,17 @@ impl Board<'_, '_> {
     }
 }
 
+/// Whether what was written is on the disk.
+fn saved(p: &Page, c: Palette) -> (&'static str, Color) {
+    match (p.stuck, p.note.changed()) {
+        (true, _) => ("Not saved", c.bad),
+        (_, true) => ("Writing", c.faint),
+        _ => ("Saved", c.faint),
+    }
+}
+/// Where a note begins that is read or written next to the files, and the room below its last line.
+pub const PEEK: f32 = 84.0;
+pub const BELOW: f32 = 60.0;
 /// How many pages of a file are shown.
 pub const SHEETS: u32 = 6;
 /// Where the picture of a file is in the details, by the size of those.
@@ -1568,6 +1647,9 @@ pub fn tip(st: &State, a: &Act) -> Option<String> {
         Act::Around("**") => "Bold  (Ctrl B)".into(),
         Act::Around("*") => "Italic  (Ctrl I)".into(),
         Act::Around(_) => "Code".into(),
+        Act::Beside if st.beside.is_some() => "Back to the files  (Esc)".into(),
+        Act::Beside => "Write here  (Ctrl E)".into(),
+        Act::Open if st.beside.is_some() => "Open it with more room".into(),
         Act::NoteLink => "Link to a note  (Ctrl K)".into(),
         Act::Task => "Task  (Ctrl Enter)".into(),
         Act::TakeOut => "Take out of the workspace. The files stay".into(),
@@ -1688,6 +1770,15 @@ fn two_lines(s: &str, fits: impl Fn(&str) -> bool) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_window_takes_over_how_files_are_shown_and_not_where_another_one_is() {
+        let mut disk = Kept { place: "C:\\a".into(), window: Some([1, 2, 3, 4]), ..Default::default() };
+        let mine = Kept { place: "C:\\b".into(), sort: Sort::Date, down: true, grid: false, ..Default::default() };
+        assert!(!disk.same_view(&mine));
+        disk.take_view(&mine);
+        assert!(disk.same_view(&mine) && disk.sort == Sort::Date && disk.down && !disk.grid);
+        assert_eq!((disk.place.as_str(), disk.window), ("C:\\a", Some([1, 2, 3, 4])));
+    }
     #[test]
     fn long_names_break_well() {
         let fits = |s: &str| s.chars().count() <= 10;

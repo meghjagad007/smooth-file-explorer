@@ -1,4 +1,5 @@
 //! The program behind the window: what happens, and what has to be drawn because of it.
+mod beside;
 mod film;
 mod jump;
 mod side;
@@ -12,6 +13,7 @@ use crate::md::Link as To;
 use crate::model::*;
 use crate::note::{is_note, stamp, Note, Pos};
 use crate::ops::{self, Job, Outcome, Undo};
+use crate::pack;
 use crate::page::{On, Page};
 use crate::shelf::{Item as Thing, Shelf};
 use crate::system;
@@ -47,6 +49,7 @@ pub enum Cmd {
     Quit,
     Title(String),
     Open(String),
+    OpenWith(String),
     Reveal(String),
     Properties(String),
     Clip(Clip),
@@ -248,6 +251,8 @@ pub struct App {
     menu: Option<Menu>,
     leaving: Vec<(Instant, Panel)>,
     caret: Caret,
+    /// The caret of a note that is written in the details.
+    side_caret: Caret,
     dpi: f32,
     /// Pixels for one unit.
     k: f32,
@@ -294,6 +299,8 @@ pub struct App {
     due: Vec<Instant>,
     note_end: Instant,
     undo: Vec<Step>,
+    /// How files were shown when that was last written.
+    viewed: Kept,
     /// Jobs that have not ended yet.
     busy: usize,
     /// The window was closed, but there is work to finish.
@@ -367,10 +374,23 @@ impl App {
         store::load(&kept_file())
     }
     pub fn keep(&mut self, window: [i32; 4], maximised: bool) {
-        self.st.kept.window = Some(window);
-        self.st.kept.maximised = maximised;
-        self.st.kept.place = self.st.tab().place.text();
-        let _ = store::save(&kept_file(), &self.st.kept);
+        // How files are shown was written when it changed. Another window may have changed it since.
+        let mut k = Self::kept();
+        k.window = Some(window);
+        k.maximised = maximised;
+        k.place = self.st.tab().place.text();
+        (k.accent, k.wall) = (self.st.kept.accent.clone(), self.st.kept.wall.clone());
+        let _ = store::save(&kept_file(), &k);
+    }
+    /// How files are shown is written as soon as it changes, for the window that is opened next.
+    fn keep_view(&mut self) {
+        if self.st.kept.same_view(&self.viewed) {
+            return;
+        }
+        self.viewed = self.st.kept.clone();
+        let mut k = Self::kept();
+        k.take_view(&self.viewed);
+        let _ = store::save(&kept_file(), &k);
     }
 
     pub fn new(win: HWND, dpi: f32, kept: Kept, at: Option<String>) -> Result<App> {
@@ -397,6 +417,7 @@ impl App {
             disk::list(&link, 1, place, items);
             watch
         });
+        let viewed = kept.clone();
         let gfx = Gfx::new()?;
         let c = &gfx.compositor;
         let target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(win, false)? };
@@ -435,6 +456,9 @@ impl App {
         let caret = Caret::new(&gfx, pal.text)?;
         caret.visual.SetIsVisible(false)?;
         root.Children()?.InsertAtTop(&caret.visual)?;
+        let side_caret = Caret::new(&gfx, pal.accent)?;
+        side_caret.visual.SetIsVisible(false)?;
+        panels.iter().find(|p| p.0 == Isle::Details).unwrap().1.scroller.Children()?.InsertAtTop(&side_caret.visual)?;
         let grip = Frame::new(&gfx, FAR, 0.0, pal.faint)?;
         root.Children()?.InsertAtTop(&grip.visual)?;
         let insert = Frame::new(&gfx, FAR, 0.0, pal.accent)?;
@@ -476,6 +500,7 @@ impl App {
                 lift: None,
                 slides: vec![],
                 peek: None,
+                beside: None,
                 tip: None,
                 jump: None,
                 film: None,
@@ -494,6 +519,7 @@ impl App {
             menu: None,
             leaving: vec![],
             caret,
+            side_caret,
             dpi,
             k: dpi,
             round: 1.0,
@@ -525,6 +551,7 @@ impl App {
             due: vec![],
             note_end: Instant::now(),
             undo: vec![],
+            viewed,
             busy: 0,
             closing: false,
             naming: None,
@@ -722,6 +749,7 @@ impl App {
     }
     /// The current tab shows another place now.
     fn arrived(&mut self) {
+        self.leave_beside();
         self.save_all();
         // Notes that no tab shows any more are on the disk, or stay.
         let shown: HashSet<PathBuf> = self.st.tabs.iter().filter_map(|t| t.place.note().map(PathBuf::from)).collect();
@@ -1018,6 +1046,10 @@ impl App {
             }
         }
         let _ = self.paint_files();
+        // Not at every step of a hand that makes something wider.
+        if self.down.is_none() {
+            self.keep_view();
+        }
     }
 
     fn lay(&mut self) {
@@ -1037,6 +1069,14 @@ impl App {
             self.settle(i, r, spring);
         }
         self.lay_page();
+        if self.st.beside.is_some() {
+            if n.details.is_none() {
+                self.leave_beside();
+            } else {
+                self.lay_beside();
+                self.place_caret();
+            }
+        }
         let v = self.view();
         let k = self.k;
         let _ = self.files.clip.SetSize(Vector2 { X: (v.w * k).round(), Y: (v.h * k).round() });
@@ -1419,6 +1459,10 @@ impl App {
                 self.caret_to(f, x, true);
                 self.down = Some(Down::Text(f));
             }
+            Some(Down::Page) if self.st.beside.is_some() => {
+                self.select_beside(x, y);
+                self.down = Some(Down::Page);
+            }
             Some(Down::Page) => {
                 let v = self.view();
                 let past = (y - v.bottom()).max(0.0) + (y - v.y).min(0.0);
@@ -1472,7 +1516,11 @@ impl App {
         self.pointer = match spot {
             _ if grip.is_some() => Pointer::Wide,
             Some((i, n)) if matches!(self.panel(i).spots[n].act, Act::Edit(_)) => Pointer::Text,
-            None if matches!(hit, Some((Isle::Details, _))) && matches!(self.on_peek(x, y), Some(On::Link(..) | On::Task(_))) => Pointer::Hand,
+            None if matches!(hit, Some((Isle::Details, _))) => match self.on_peek(x, y) {
+                Some(On::Link(..) | On::Task(_)) => Pointer::Hand,
+                Some(On::Text(_)) => Pointer::Text,
+                None => Pointer::Arrow,
+            },
             _ => Pointer::Arrow,
         };
         if self.st.hover != spot {
@@ -1561,6 +1609,9 @@ impl App {
             return self.cmds.push(Cmd::Capture(true));
         }
         let Some((i, spot)) = hit else { return };
+        if !matches!(i, Isle::Details | Isle::Menu | Isle::Note | Isle::Buttons) {
+            self.leave_beside();
+        }
         let field = spot.and_then(|n| if let Act::Edit(f) = self.panel(i).spots[n].act { Some(f) } else { None });
         if field.is_none() && i != Isle::Jump {
             self.leave_typing();
@@ -1592,7 +1643,7 @@ impl App {
             return;
         }
         if i == Isle::Details {
-            return self.press_peek(x, y, twice);
+            return if self.st.beside.is_some() { self.press_beside(x, y, m, twice) } else { self.press_peek(x, y, twice) };
         }
         if i != Isle::Files {
             return;
@@ -1890,9 +1941,11 @@ impl App {
                 }
                 return;
             }
+            Some((Isle::Details, _)) if self.st.beside.is_some() => return self.page_menu(x, y),
             Some((Isle::Files, None)) if self.view().contains(x, y) => {}
             _ => return,
         }
+        self.leave_beside();
         if self.st.page().is_some() {
             return self.page_menu(x, y);
         }
@@ -1906,6 +1959,11 @@ impl App {
                 let mut v = vec![item(g::OPEN, "Open", "Enter", Act::Open)];
                 if sel.iter().all(|e| e.dir) {
                     v.push(item(g::TAB, "Open in new tab", "Ctrl Enter", Act::OpenInTab));
+                }
+                if let [e] = sel[..] {
+                    if !e.dir && !e.gone {
+                        v.push(item(g::MORE, "Open with", "", Act::OpenWith));
+                    }
                 }
                 if self.st.tab().place.space().is_some() || sel[0].found {
                     v.push(item(g::REVEAL, "Show in its folder", "", Act::Show(sel[0].path.clone())));
@@ -1923,7 +1981,14 @@ impl App {
                 if loose {
                     v.push(item(g::CUT, "Cut", "Ctrl X", Act::Cut));
                 }
-                v.extend([item(g::COPY, "Copy", "Ctrl C", Act::Copy), item(g::LINK, "Copy as path", "Ctrl Shift C", Act::CopyPath), line()]);
+                v.extend([item(g::COPY, "Copy", "Ctrl C", Act::Copy), item(g::LINK, "Copy as path", "Ctrl Shift C", Act::CopyPath)]);
+                let paths: Vec<PathBuf> = sel.iter().map(|e| e.path.clone()).collect();
+                if matches!(&paths[..], [p] if !sel[0].dir && pack::stem(p).is_some()) {
+                    v.push(item(g::ZIP, "Unpack into a folder", "", Act::Unzip));
+                } else if loose && pack::home(&paths).is_some() {
+                    v.push(item(g::ZIP, "Pack into a ZIP file", "", Act::Zip));
+                }
+                v.push(line());
                 if loose {
                     if sel.len() == 1 {
                         v.push(item(g::RENAME, "Rename", "F2", Act::Rename));
@@ -1944,6 +2009,7 @@ impl App {
                 if self.st.tab().place.folder().is_some() {
                     v.push(item(g::NEW_FOLDER, "New folder", "Ctrl Shift N", Act::NewFolder));
                     v.push(item(g::NOTE, "New note", "Ctrl N", Act::NewNote));
+                    v.push(item(g::NEW_FILE, "New text file", "", Act::NewFile));
                     if clipboard::has_files() {
                         v.push(item(g::PASTE, "Paste", "Ctrl V", Act::Paste));
                     }
@@ -1963,7 +2029,12 @@ impl App {
                 v.push(item(if system::is_default() { g::CHECK } else { ' ' }, "Open all folders here", "", Act::Default));
                 v.push(item(g::SETTINGS, "Settings", "Ctrl ,", Act::Settings));
                 if self.st.tab().place.folder().is_some() {
-                    v.extend([line(), item(g::REVEAL, "Open in Windows Explorer", "", Act::Reveal), item(g::INFO, "Properties", "Alt Enter", Act::Properties)]);
+                    v.extend([
+                        line(),
+                        item(g::TERMINAL, "Open in Terminal", "", Act::Terminal),
+                        item(g::REVEAL, "Open in Windows Explorer", "", Act::Reveal),
+                        item(g::INFO, "Properties", "Alt Enter", Act::Properties),
+                    ]);
                 }
                 v
             }
@@ -2020,10 +2091,15 @@ impl App {
     }
 
     fn act(&mut self, a: Act) {
-        if self.st.page().is_some() && self.act_page(&a) {
+        if self.st.beside.is_some() {
+            if self.act_beside(&a) {
+                return;
+            }
+        } else if self.st.page().is_some() && self.act_page(&a) {
             return;
         }
         match a {
+            Act::Beside => self.begin_beside(None),
             Act::NewNote => self.new_note(),
             // Those are about a note, and there is none.
             Act::Read(_) | Act::Around(_) | Act::NoteLink | Act::Task | Act::SelectAll | Act::Line(_) => {}
@@ -2171,6 +2247,33 @@ impl App {
             Act::NewFolder => {
                 if let Some(dir) = self.st.tab().place.folder().map(PathBuf::from) {
                     self.start(Job::NewFolder { dir });
+                }
+            }
+            Act::NewFile => {
+                if let Some(dir) = self.st.tab().place.folder().map(PathBuf::from) {
+                    self.start(Job::NewFile { dir });
+                }
+            }
+            Act::Zip | Act::Unzip => {
+                let mut paths: Vec<PathBuf> = self.st.tab().selected().iter().map(|e| e.path.clone()).collect();
+                if a == Act::Zip && !paths.is_empty() {
+                    self.say("Packing".into(), false);
+                    self.start(Job::Zip { paths });
+                } else if let Some(path) = paths.pop() {
+                    self.say("Unpacking".into(), false);
+                    self.start(Job::Unzip { path });
+                }
+            }
+            Act::OpenWith => {
+                if let Some(p) = self.paths().into_iter().next() {
+                    self.cmds.push(Cmd::OpenWith(p));
+                }
+            }
+            Act::Terminal => {
+                if let Some(p) = self.st.tab().place.folder() {
+                    if !pack::terminal(&p.to_string_lossy()) {
+                        self.say("There is no Terminal on this computer".into(), false);
+                    }
                 }
             }
             Act::Undo => {
@@ -2463,12 +2566,13 @@ impl App {
                 let act = match k.0 as u8 as char {
                     'T' if m.shift => Some(Act::Reopen),
                     'T' => Some(Act::NewTab),
-                    'B' if !self.st.writing() => Some(Act::Side),
+                    'B' if !self.st.paper().is_some_and(|p| !p.read) => Some(Act::Side),
                     'W' => Some(Act::CloseTab(self.st.now)),
                     'L' => Some(Act::Edit(Field::Address)),
                     'P' => Some(Act::Jump),
                     'H' => Some(Act::Hidden),
                     'N' if !m.shift => Some(Act::NewNote),
+                    'E' if self.st.beside.is_some() || self.st.page().is_none() && self.st.peek.as_ref().is_some_and(|k| is_note(&k.path)) => Some(Act::Beside),
                     'E' if self.st.page().is_some() => Some(Act::Read(self.st.writing())),
                     'F' | 'E' => Some(Act::Edit(Field::Search)),
                     'R' => Some(Act::Refresh),
@@ -2485,7 +2589,7 @@ impl App {
         if self.st.edit.is_some() {
             return self.key_in_text(k, m);
         }
-        if self.st.page().is_some() {
+        if self.st.paper().is_some() {
             return self.key_page(k, m);
         }
         let n = self.st.tab().shown.len() as isize;
@@ -2513,6 +2617,12 @@ impl App {
                     self.tab_mut().click(f, Mods { ctrl: true, ..m });
                     self.chosen();
                 }
+                return true;
+            }
+            _ if m.ctrl && m.shift && letter('A') => {
+                let t = self.tab_mut();
+                t.sel = (0..n as usize).filter(|i| !t.sel.contains(i)).collect();
+                self.chosen();
                 return true;
             }
             _ if m.ctrl && letter('A') => {
@@ -2623,8 +2733,8 @@ impl App {
         if self.st.edit.is_some() {
             return self.put(c.encode_utf8(&mut [0; 4]));
         }
-        if self.st.page().is_some() {
-            if self.st.writing() {
+        if let Some(p) = self.st.paper() {
+            if !p.read {
                 self.write(|p| p.note.insert(c.encode_utf8(&mut [0; 4])));
             }
             return;
@@ -2671,20 +2781,7 @@ impl App {
     fn open_note(&mut self, p: PathBuf, ticket: u64) {
         self.watch = p.parent().and_then(|d| Watch::new(&self.link, ticket, d));
         let known = self.st.pages.contains_key(&p);
-        let mut problem = None;
-        if let Some(page) = self.st.pages.get_mut(&p) {
-            // Another program may have written to it.
-            let now = stamp(&p);
-            if !page.note.changed() && now.is_some() && now != page.note.stamp {
-                problem = page.note.renew(&p).err();
-                page.words = page.note.words();
-            }
-        } else {
-            match Note::read(&p) {
-                Ok(n) => _ = self.st.pages.insert(p.clone(), Page::new(n)),
-                Err(e) => problem = Some(e),
-            }
-        }
+        let problem = self.take_in(&p).err();
         let t = self.tab_mut();
         t.loading = false;
         if !known {
@@ -2699,32 +2796,48 @@ impl App {
             disk::vault(&self.link, root);
         }
     }
+    /// Read a note, or read it again if another program has written to it.
+    fn take_in(&mut self, p: &std::path::Path) -> std::result::Result<(), String> {
+        let Some(page) = self.st.pages.get_mut(p) else {
+            self.st.pages.insert(p.into(), Page::new(Note::read(p)?));
+            return Ok(());
+        };
+        let now = stamp(p);
+        if !page.note.changed() && now.is_some() && now != page.note.stamp {
+            let done = page.note.renew(p);
+            page.words = page.note.words();
+            return done;
+        }
+        Ok(())
+    }
     fn lay_page(&mut self) {
         let w = self.view().w;
         let sh = self.gfx.shared.clone();
         let Some(path) = self.st.tab().place.note().map(PathBuf::from) else { return };
         if let Some(p) = self.st.pages.get_mut(&path) {
+            p.narrow(false);
             p.lay(&sh, w, &path);
         }
         self.place_caret();
     }
     fn place_caret(&mut self) {
         let on = self.active && self.st.edit.is_none();
-        if let Some(p) = self.st.page().filter(|p| !p.read && on) {
+        let (c, other, down) = if self.st.beside.is_some() { (&self.side_caret, &self.files.caret, PEEK) } else { (&self.files.caret, &self.side_caret, 0.0) };
+        let _ = other.visual.SetIsVisible(false);
+        if let Some(p) = self.st.paper().filter(|p| !p.read && on) {
             let (x, y, h) = p.spot(p.note.caret);
-            let r = rect(p.x + x - 0.75, y + h * 0.12, 1.6, h * 0.76).scale(self.k);
-            let c = &self.files.caret;
+            let r = rect(p.x + x - 0.75, down + y + h * 0.12, 1.6, h * 0.76).scale(self.k);
             let _ = self.gfx.compositor.CreateColorBrushWithColor(smooth_compose::glass::ui_color(self.st.pal.accent)).and_then(|b| c.visual.SetBrush(&b));
             let _ = c.place(r);
             let _ = c.visual.SetIsVisible(true);
         } else {
-            let _ = self.files.caret.visual.SetIsVisible(false);
+            let _ = c.visual.SetIsVisible(false);
         }
     }
     /// Change something about the note in front, and show it.
     fn write(&mut self, change: impl FnOnce(&mut Page)) {
         const REST: Duration = Duration::from_millis(900);
-        let Some(path) = self.st.tab().place.note().map(PathBuf::from) else { return };
+        let Some(path) = self.st.in_hand().map(PathBuf::from) else { return };
         let Some(p) = self.st.pages.get_mut(&path) else { return };
         let (rev, high, was) = (p.note.rev, p.high, p.note.changed());
         change(p);
@@ -2735,6 +2848,19 @@ impl App {
             p.words = p.note.words();
         }
         let (grown, count) = (p.high, p.words != words);
+        if self.st.beside.is_some() {
+            if wrote {
+                self.save = Some(Instant::now() + REST);
+                self.after(REST.as_millis() as u32 + 10);
+            }
+            self.dirty.insert(Isle::Details);
+            self.lay_beside();
+            if self.too_long() {
+                return self.beside_to_tab();
+            }
+            self.place_caret();
+            return self.see_beside();
+        }
         self.lay_page();
         let new = self.st.page().map_or(grown, |p| p.high);
         self.redo = true;
@@ -2756,6 +2882,9 @@ impl App {
         self.see_caret();
     }
     fn see_caret(&mut self) {
+        if self.st.beside.is_some() {
+            return self.see_beside();
+        }
         let Some(p) = self.st.page().filter(|p| !p.read) else { return };
         let (_, y, h) = p.spot(p.note.caret);
         let (at, v) = (self.files.scroll.target(), self.view());
@@ -2795,7 +2924,7 @@ impl App {
                     }
                 }
             }
-            self.dirty.insert(Isle::Files);
+            self.dirty.extend([Isle::Files, Isle::Details]);
         }
         if let Some(s) = say {
             self.say(s, false);
@@ -2864,13 +2993,17 @@ impl App {
         Some(p.on(fx - p.x, fy))
     }
     fn press_page(&mut self, x: f32, y: f32, m: Mods, twice: bool) {
-        let Some(on) = self.on_page(x, y) else { return };
-        let (read, line) = self.st.page().map_or((true, 0), |p| (p.read, p.note.caret.line));
+        if let Some(on) = self.on_page(x, y) {
+            self.press_paper(on, m, twice);
+        }
+    }
+    fn press_paper(&mut self, on: On, m: Mods, twice: bool) {
+        let (read, line) = self.st.paper().map_or((true, 0), |p| (p.read, p.note.caret.line));
         match on {
             On::Task(i) => self.write(|p| p.note.tick(i)),
             // In the line being written, a click is about the letters.
             On::Link(to, at) if read || at.line != line || m.ctrl => {
-                if let Some(here) = self.st.tab().place.note().map(PathBuf::from) {
+                if let Some(here) = self.st.in_hand().map(PathBuf::from) {
                     self.follow(to, here, m.ctrl);
                 }
             }
@@ -2945,7 +3078,7 @@ impl App {
         }
     }
     fn page_menu(&mut self, x: f32, y: f32) {
-        let Some(p) = self.st.page() else { return };
+        let Some(p) = self.st.paper() else { return };
         let some = p.note.caret != p.note.anchor;
         let mut v = vec![];
         if some {
@@ -2962,6 +3095,10 @@ impl App {
         if !p.read {
             v.extend([item(g::LINK, "Link to a note", "Ctrl K", Act::NoteLink), item(g::TASK, "Task", "Ctrl Enter", Act::Task), line()]);
         }
+        if self.st.beside.is_some() {
+            v.extend([item(g::OPEN, "Open it with more room", "", Act::Open), item(g::CHECK, "Done", "Esc", Act::Beside)]);
+            return self.open_menu(v, x, y);
+        }
         v.extend([
             item(g::SPACE, "Add to a workspace", "", Act::SpaceMenu),
             item(g::RENAME, "Rename", "F2", Act::Rename),
@@ -2974,9 +3111,9 @@ impl App {
     }
     /// What an action means for a note. Returns whether it means anything.
     fn act_page(&mut self, a: &Act) -> bool {
-        let Some(path) = self.st.tab().place.note().map(PathBuf::from) else { return false };
-        let writing = self.st.writing();
-        let text = |a: &App| a.st.page().map(|p| p.note.selected()).unwrap_or_default();
+        let Some(path) = self.st.in_hand().map(PathBuf::from) else { return false };
+        let writing = self.st.paper().is_some_and(|p| !p.read);
+        let text = |a: &App| a.st.paper().map(|p| p.note.selected()).unwrap_or_default();
         match a {
             Act::Read(on) => {
                 if let Some(p) = self.st.pages.get_mut(&path) {
@@ -3033,8 +3170,8 @@ impl App {
         true
     }
     fn key_page(&mut self, k: VIRTUAL_KEY, m: Mods) -> bool {
-        let writing = self.st.writing();
-        let view = self.view();
+        let writing = self.st.paper().is_some_and(|p| !p.read);
+        let view = if self.st.beside.is_some() { self.panel(Isle::Details).at } else { self.view() };
         let letter = |c: char| m.ctrl && !m.alt && k.0 == c as u16;
         if !writing {
             let by = match k {
@@ -3086,6 +3223,7 @@ impl App {
             VK_DELETE => self.write(|p| p.note.delete_right(ctrl)),
             VK_TAB => self.write(|p| p.note.indent(shift)),
             VK_F2 => return self.did(Act::Rename),
+            VK_ESCAPE if self.st.beside.is_some() && self.st.paper().is_some_and(|p| p.note.caret == p.note.anchor) => self.leave_beside(),
             VK_ESCAPE => self.write(|p| p.note.place(p.note.caret, false)),
             _ if letter('A') => return self.did(Act::SelectAll),
             _ if letter('B') => return self.did(Act::Around("**")),

@@ -64,6 +64,10 @@ fn obey(h: HWND, c: Cmd) {
             Cmd::Quit => _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)),
             Cmd::Title(t) => _ = SetWindowTextW(h, &HSTRING::from(t)),
             Cmd::Open(p) => _ = util::open(&p),
+            Cmd::OpenWith(p) => {
+                let p = HSTRING::from(p);
+                _ = SHOpenWithDialog(Some(h), &OPENASINFO { pcszFile: PCWSTR(p.as_ptr()), pcszClass: PCWSTR::null(), oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_EXEC });
+            }
             Cmd::Reveal(p) => _ = util::reveal(&p),
             Cmd::Properties(p) => _ = SHObjectProperties(Some(h), SHOP_FILEPATH, &HSTRING::from(p), None),
             Cmd::Clip(c) => _ = clipboard::write(util::id(h), &c),
@@ -276,6 +280,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 let r = p.rcNormalPosition;
                 let max = p.showCmd == SW_SHOWMAXIMIZED.0 as u32 || p.flags.contains(WPF_RESTORETOMAXIMIZED);
                 with(|a| a.keep([r.left, r.top, r.right, r.bottom], max));
+                // All is on the disk. What Windows still has to tidy up must not keep a program alive that nobody sees.
+                util::thread("end", || {
+                    std::thread::sleep(std::time::Duration::from_secs(4));
+                    let _ = windows::Win32::System::Threading::TerminateProcess(windows::Win32::System::Threading::GetCurrentProcess(), 0);
+                });
                 PostQuitMessage(0);
                 return LRESULT(0);
             }

@@ -11,6 +11,7 @@ mod md;
 mod model;
 mod note;
 mod ops;
+mod pack;
 mod page;
 mod shelf;
 mod system;

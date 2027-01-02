@@ -34,6 +34,16 @@ pub enum Job {
     NewFolder {
         dir: PathBuf,
     },
+    /// An empty text file.
+    NewFile {
+        dir: PathBuf,
+    },
+    Zip {
+        paths: Vec<PathBuf>,
+    },
+    Unzip {
+        path: PathBuf,
+    },
     /// To the Recycle Bin.
     Delete {
         paths: Vec<PathBuf>,
@@ -289,6 +299,31 @@ fn new_folder(desk: Desk, dir: &Path) -> Outcome {
     Outcome { text, dir: Some(dir.into()), name_it: !made.is_empty(), undo: some(made.clone(), Undo::Recycle), made, moves: vec![] }
 }
 
+fn new_file(dir: &Path) -> Outcome {
+    let name = |n: usize| if n == 1 { "New text file.txt".to_string() } else { format!("New text file ({n}).txt") };
+    for p in (1..1000).map(|n| dir.join(name(n))) {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(_) => return Outcome { dir: Some(dir.into()), name_it: true, undo: Some(Undo::Recycle(vec![p.clone()])), made: vec![p], ..Default::default() },
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Outcome { text: format!("No file was made. {e}"), ..Default::default() },
+        }
+    }
+    Outcome::default()
+}
+/// Something new was made out of files, which stay as they are.
+fn made(verb: &str, done: std::result::Result<PathBuf, String>) -> Outcome {
+    match done {
+        Ok(p) => Outcome {
+            text: format!("{verb} \"{}\"", p.file_name().unwrap_or_default().to_string_lossy()),
+            dir: p.parent().map(PathBuf::from),
+            undo: Some(Undo::Recycle(vec![p.clone()])),
+            made: vec![p],
+            ..Default::default()
+        },
+        Err(e) => Outcome { text: format!("That did not work. {e}"), ..Default::default() },
+    }
+}
+
 fn delete(desk: Desk, paths: &[PathBuf]) -> Outcome {
     // Windows warns before it deletes something for good that the Recycle Bin cannot take.
     let done = desk.perform(FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING, |op| unsafe {
@@ -383,6 +418,9 @@ fn run(desk: Desk, job: &Job) -> Outcome {
         }
         Job::Rename { path, name } => rename(desk, &long(path), name),
         Job::NewFolder { dir } => new_folder(desk, &long(dir)),
+        Job::NewFile { dir } => new_file(&long(dir)),
+        Job::Zip { paths } => made("Packed into", crate::pack::zip(&all(paths))),
+        Job::Unzip { path } => made("Unpacked into", crate::pack::unzip(&long(path))),
         Job::Delete { paths } => delete(desk, &all(paths)),
         Job::Undo(u) => undo(desk, u),
     }
@@ -509,6 +547,15 @@ mod tests {
         assert_ne!(one.made, two.made);
         back(&two);
         assert!(one.made[0].is_dir() && !two.made[0].exists());
+    }
+    #[test]
+    fn new_files_never_share_a_name() {
+        let r = Room::new("file");
+        let make = || act(Job::NewFile { dir: r.0.join("a") });
+        let (one, two) = (make(), make());
+        assert!(one.name_it && one.made[0].is_file() && two.made[0].is_file() && one.made != two.made);
+        back(&two);
+        assert!(one.made[0].is_file() && !two.made[0].exists());
     }
     #[test]
     fn deleted_things_come_back() {

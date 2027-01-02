@@ -471,6 +471,8 @@ pub const GAP: f32 = 10.0;
 pub const TOP: f32 = 52.0;
 pub const TAB: f32 = 156.0;
 pub const TAB_PLUS: f32 = 44.0;
+/// With less than this for each, the tabs become wider than the side.
+const TAB_LEAST: f32 = 40.0;
 
 /// The least room the islands need to be of use.
 pub const SIDE: (f32, f32) = (168.0, 460.0);
@@ -499,20 +501,12 @@ pub fn isles(w: f32, h: f32, tabs: usize, want: Sides, style: Top) -> Isles {
         }
     }
     all.cut_top(GAP);
-    let gap = if under.is_some() { 2.0 } else { GAP };
-    let buttons = top.cut_right(if w < 900.0 { 120.0 } else { 172.0 });
-    top.cut_right(gap);
-    let search = top.cut_right((w * 0.2).clamp(120.0, 280.0));
-    top.cut_right(gap);
-    let wish = tabs as f32 * TAB + TAB_PLUS + 8.0;
-    let tabs = top.cut_left(wish.min(top.w * if w < 900.0 { 0.38 } else { 0.55 }));
-    top.cut_left(gap);
     let or = |own: f32, auto: f32| if own > 0.0 { own } else { auto };
     // Each leaves enough for the others.
     let mut left = all.w - FILES;
     let mut side = want.side.map(|s| or(s, (w * 0.19).clamp(196.0, 250.0)).clamp(SIDE.0, SIDE.1)).filter(|_| left >= SIDE.0 + GAP);
     let need = side.map_or(0.0, |_| SIDE.0 + GAP);
-    let details = want.details.filter(|_| left >= need + PANE + GAP).map(|d| or(d, (w * 0.24).clamp(250.0, 340.0)).clamp(PANE, left - need - GAP));
+    let details = want.details.filter(|_| left >= need + PANE + GAP).map(|d| or(d, (w * 0.26).clamp(292.0, 360.0)).clamp(PANE, left - need - GAP));
     if let Some(d) = details {
         left -= d + GAP;
     }
@@ -527,7 +521,23 @@ pub fn isles(w: f32, h: f32, tabs: usize, want: Sides, style: Top) -> Isles {
         all.cut_right(GAP);
         d
     });
-    Isles { top: under, tabs, address: top, search, buttons, side, files: all, details }
+    // What is above begins and ends where the islands below do.
+    let end = top.right();
+    let from = details.map_or(end - if w < 900.0 { 120.0 } else { 172.0 } - GAP - (w * 0.2).clamp(120.0, 280.0), |d| d.x);
+    let (mut last, mut first) = (rect(from, top.y, end - from, top.h), rect(top.x, top.y, from - GAP - top.x, top.h));
+    let buttons = last.cut_right(if last.w < 172.0 + GAP + 110.0 { 110.0 } else { 172.0 });
+    last.cut_right(GAP);
+    // Many tabs need more than that. The way to the folder keeps enough to be read.
+    let room = |each: f32| tabs as f32 * each + TAB_PLUS + 8.0;
+    let most = first.w - GAP - 160.0;
+    let wide = match side {
+        Some(s) if room(TAB_LEAST) <= s.right() - first.x => s.right() - first.x,
+        Some(s) => room(TAB).min(first.w * 0.55).max(s.right() - first.x),
+        None => room(TAB).min(first.w * 0.55),
+    };
+    let tabs = first.cut_left(wide.min(most));
+    first.cut_left(GAP);
+    Isles { top: under, tabs, address: first, search: last, buttons, side, files: all, details }
 }
 
 pub fn bytes(n: u64) -> String {
@@ -717,6 +727,25 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn the_top_lines_up_with_what_is_below() {
+        let own = Sides { side: Some(0.0), details: Some(0.0) };
+        for (w, want) in [1000.0, 1280.0, 1920.0].iter().flat_map(|&w| [own, Sides { side: Some(287.0), details: Some(400.0) }].map(|s| (w, s))) {
+            for tabs in 1..=3 {
+                let i = isles(w, 700.0, tabs, want, Top::Islands);
+                let (side, details) = (i.side.unwrap(), i.details.unwrap());
+                assert_eq!((i.tabs.x, i.tabs.right()), (side.x, side.right()), "{w} {want:?}");
+                assert!((i.address.x - i.files.x).abs() < 0.01 && (i.address.right() - i.files.right()).abs() < 0.01, "{w} {i:?}");
+                assert!(i.search.x == details.x && (i.buttons.right() - details.right()).abs() < 0.01, "{w} {i:?}");
+            }
+            // More of them take some of the line next to them, and the other edges stay.
+            let i = isles(w, 700.0, 12, want, Top::Islands);
+            assert!(i.tabs.right() > i.side.unwrap().right() && (i.address.right() - i.files.right()).abs() < 0.01);
+        }
+        // Without the sides, the outer edges still are the same.
+        let i = isles(1280.0, 700.0, 1, Sides::default(), Top::Islands);
+        assert!(i.tabs.x == i.files.x && (i.buttons.right() - i.files.right()).abs() < 0.01);
     }
     #[test]
     fn keys_start_somewhere() {
