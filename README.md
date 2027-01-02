@@ -104,4 +104,6 @@ This is a personal version and not affiliated with Smooth or Microsoft. Please d
 
 ## Contributions
 
-This is a personal project, so I do not take issues or pull requests. You are free to fork it under the license.
+Found a problem or have an idea? [Open an issue](https://github.com/meghjagad007/smooth-file-explorer/issues). Please say which version of the explorer and of Windows you have, and what you did before it happened.
+
+This is a personal project, so answers can take a while and I do not take pull requests. You are free to fork it under the license.
