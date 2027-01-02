@@ -21,7 +21,7 @@ use smooth_compose::glass::{fade, go};
 use smooth_compose::parts::{soft_edges, Caret, Frame};
 use smooth_compose::{Backdrop, Bitmap, Gfx, Glass, GlassStyle, Layer, Shape};
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Clock, Config, Glass as Kind, MotionSpeed, MotionStyle, Start, Theme, Top};
+use smooth_core::config::{Animations, Border, Clock, Config, Glass as Kind, MotionSpeed, MotionStyle, Saving, Start, Theme, Top};
 use smooth_core::edit::{Move, TextBox};
 use smooth_core::{rect, store, Rect};
 use smooth_motion::{Animated, Motion, Speed, Spring, Style};
@@ -251,6 +251,8 @@ pub struct App {
     dpi: f32,
     /// Pixels for one unit.
     k: f32,
+    /// How round corners are. 1: as they were drawn.
+    round: f32,
     /// Of the window, in pixels.
     size: (i32, i32),
     dirty: HashSet<Isle>,
@@ -401,8 +403,8 @@ impl App {
         let root = c.CreateContainerVisual()?;
         target.SetRoot(&root)?;
         let pal = Palette::new(true, Color::parse(&kept.accent).unwrap_or(Color::WHITE), 0.62);
-        let plain = |s: f32| GlassStyle::new(&gfx, Backdrop::Solid, dpi, s);
-        let (style, lifted) = (plain(1.0)?, plain(1.0)?);
+        let plain = || GlassStyle::new(&gfx, Backdrop::Solid, dpi, (1.0, 1.0), (0.0, 1.0));
+        let (style, lifted) = (plain()?, plain()?);
         let mut panels = vec![];
         for i in [Isle::Top, Isle::Tabs, Isle::Address, Isle::Search, Isle::Buttons, Isle::Side, Isle::Details, Isle::Files, Isle::Pill, Isle::Note, Isle::Name, Isle::Jump, Isle::Tip] {
             panels.push((i, Panel::new(&gfx, &root, &style, &pal, floats(i))?));
@@ -494,6 +496,7 @@ impl App {
             caret,
             dpi,
             k: dpi,
+            round: 1.0,
             size: (0, 0),
             dirty: HashSet::new(),
             redo: false,
@@ -584,28 +587,52 @@ impl App {
             "windows" => sys.accent.map(|c| smooth_core::color::readable(smooth_core::color::rgb(c))),
             c => Color::parse(c),
         };
-        let pal = Palette::new(dark, accent.or_else(|| Color::parse(&self.st.kept.accent)).unwrap_or(Color::WHITE), cfg.look.tint);
+        let mut pal = Palette::new(dark, accent.or_else(|| Color::parse(&self.st.kept.accent)).unwrap_or(Color::WHITE), cfg.look.tint);
+        let line = match cfg.look.border {
+            Border::Normal => None,
+            Border::Clear if dark => Some(Color::WHITE.alpha(0.45)),
+            Border::Clear => Some(Color::BLACK.alpha(0.30)),
+            Border::Off => Some(Color::WHITE.alpha(0.0)),
+        };
+        if let Some(line) = line {
+            pal.rim = (line, line.alpha(line.a * 0.6));
+        }
+        // A contrast theme of Windows comes before what somebody likes.
+        if let Some(c) = util::contrast() {
+            pal = Palette::contrast(c);
+        }
+        let saving = match cfg.look.saving {
+            Saving::Windows => smooth_platform::power::battery().is_some_and(|b| b.saver),
+            Saving::Always => true,
+            Saving::Never => false,
+        };
         self.st.pal = pal;
         self.st.motion = Motion {
-            style: if cfg.look.style == MotionStyle::Calm { Style::Calm } else { Style::Springy },
+            style: if cfg.look.style == MotionStyle::Calm || saving { Style::Calm } else { Style::Springy },
             speed: match cfg.look.speed {
                 MotionSpeed::Relaxed => Speed::Relaxed,
                 MotionSpeed::Normal => Speed::Normal,
                 MotionSpeed::Snappy => Speed::Snappy,
             },
-            reduced: !sys.animations,
+            reduced: match cfg.look.animations {
+                Animations::Windows => !sys.animations,
+                Animations::On => false,
+                Animations::Off => true,
+            },
         };
         self.st.h24 = match cfg.general.clock {
             Clock::Auto => sys.h24,
             Clock::H24 => true,
             Clock::H12 => false,
         };
-        self.k = self.dpi * cfg.general.size.factor();
+        self.k = self.dpi * cfg.general.size / 100.0;
         self.gfx.shared.set_family(&cfg.look.font);
-        let solid = !sys.transparency || cfg.look.glass == Kind::Solid;
+        let solid = !sys.transparency || saving || !util::live_glass() || cfg.look.glass == Kind::Solid || pal.edge.is_some();
         let backdrop = || if solid { Backdrop::Solid } else { Backdrop::Live };
-        let strength = if dark { 0.8 } else { 0.4 };
-        let made = GlassStyle::reaching(&self.gfx, backdrop(), self.k, strength, MARGIN).and_then(|s| Ok((s, GlassStyle::new(&self.gfx, backdrop(), self.k, strength)?)));
+        self.round = cfg.look.corners / 100.0;
+        let dark_by = if pal.edge.is_some() { 0.0 } else { cfg.look.shadows / 100.0 };
+        let shadow = (if dark { 0.8 } else { 0.4 } * dark_by, self.round);
+        let made = GlassStyle::reaching(&self.gfx, backdrop(), self.k, shadow, (0.0, 1.0), MARGIN).and_then(|s| Ok((s, GlassStyle::new(&self.gfx, backdrop(), self.k, shadow, (0.0, 1.0))?)));
         if let Ok((s, l)) = made {
             (self.style, self.lifted) = (s, l);
         }
@@ -621,7 +648,7 @@ impl App {
         let _ = f.bar.color(&self.gfx, pal.faint.alpha(pal.faint.a * 0.6));
         let bare = cfg.explorer.top != Top::Islands;
         for i in [Isle::Tabs, Isle::Address, Isle::Search, Isle::Buttons] {
-            let _ = self.panel(i).glass.bare(bare);
+            let _ = self.panel(i).glass.bare(bare, Duration::ZERO);
         }
         let was = std::mem::replace(&mut self.st.prefs, cfg.explorer);
         for t in &mut self.st.tabs {
@@ -1092,7 +1119,7 @@ impl App {
         self.lay_note();
     }
     fn settle(&mut self, i: Isle, r: Option<Rect>, on: Option<Spring>) {
-        let (k, motion, flat) = (self.k, self.st.motion, i == Isle::Top && self.st.prefs.top == Top::Edge);
+        let (k, round, motion, flat) = (self.k, self.round, self.st.motion, i == Isle::Top && self.st.prefs.top == Top::Edge);
         let p = self.panel_mut(i);
         let Some(r) = r else {
             if p.glass.visible() {
@@ -1115,7 +1142,7 @@ impl App {
         } else {
             22.0
         };
-        let _ = p.glass.move_to(Shape { rect: px, radius: radius * k }, on.filter(|_| shown));
+        let _ = p.glass.move_to(Shape { rect: px, radius: radius * round * k }, on.filter(|_| shown));
         if !shown {
             let low = if matches!(i, Isle::Pill | Isle::Note) { px.bottom() } else { px.cy() };
             let _ = p.glass.pop_in((px.cx(), low), motion.popover());
@@ -1951,7 +1978,7 @@ impl App {
         let Ok(mut panel) = Panel::new(&self.gfx, &self.root, &self.lifted, &self.st.pal, true) else { return };
         panel.at = r;
         let px = rect((r.x * self.k).round(), (r.y * self.k).round(), (r.w * self.k).round(), (r.h * self.k).round());
-        let _ = panel.glass.move_to(Shape { rect: px, radius: 15.0 * self.k }, None);
+        let _ = panel.glass.move_to(Shape { rect: px, radius: 15.0 * self.round * self.k }, None);
         let _ = panel.glass.pop_in((x * self.k, y * self.k), self.st.motion.popover());
         self.menu = Some(Menu { panel, items, at: None });
         self.dirty.insert(Isle::Menu);
@@ -2355,7 +2382,7 @@ impl App {
         let left = self.panel(isle_of(f)).at.x + self.text_x;
         let sh = self.gfx.shared.clone();
         self.edit(|t| {
-            let at = sh.char_at(&t.text, 14.0, 400, x - left);
+            let at = sh.char_at(&t.text, 14.0, 400, x - left, false);
             t.place(at, select);
         });
     }
@@ -2557,7 +2584,7 @@ impl App {
             _ if m.ctrl && !m.alt => match k.0 as u8 as char {
                 'A' => self.edit(|t| t.select_all()),
                 'V' => {
-                    if let Some(Clip::Text(s)) = clipboard::read(0) {
+                    if let Some(s) = clipboard::read_text(0) {
                         self.put(&s);
                     }
                 }
@@ -2979,7 +3006,7 @@ impl App {
                 }
             }
             Act::Paste => {
-                if let Some(Clip::Text(s)) = clipboard::read(0).filter(|_| writing) {
+                if let Some(s) = clipboard::read_text(0).filter(|_| writing) {
                     self.write(|p| {
                         p.note.pause();
                         p.note.insert(&s);

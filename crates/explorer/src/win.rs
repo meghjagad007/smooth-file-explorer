@@ -64,7 +64,7 @@ fn obey(h: HWND, c: Cmd) {
             Cmd::Quit => _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)),
             Cmd::Title(t) => _ = SetWindowTextW(h, &HSTRING::from(t)),
             Cmd::Open(p) => _ = util::open(&p),
-            Cmd::Reveal(p) => util::reveal(&p),
+            Cmd::Reveal(p) => _ = util::reveal(&p),
             Cmd::Properties(p) => _ = SHObjectProperties(Some(h), SHOP_FILEPATH, &HSTRING::from(p), None),
             Cmd::Clip(c) => _ = clipboard::write(util::id(h), &c),
             Cmd::Files(f, cut) => {
