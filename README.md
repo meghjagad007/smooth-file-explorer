@@ -7,7 +7,7 @@ Smooth is a taskbar, launcher and Alt+Tab made of glass. I liked it so much that
 
 **Up to date with Smooth 0.7.2**, its latest version, as of January 2027. What that brought is in [Smooth's changelog](CHANGELOG.md), and what is new in the explorer in [its own](docs/explorer/CHANGELOG.md).
 
-It is small and quick, like Smooth: one file of 2.4 MB, a window in about an eighth of a second, 30 to 70 MB of memory, and no work for the processor while nothing happens.
+It is small and quick, like Smooth: one file of 2.1 MB, a window in about an eighth of a second, 30 to 70 MB of memory, and no work for the processor while nothing happens.
 Measured on my PC, from starting the program until its window shows.
 
 ## Tracker
